@@ -757,7 +757,10 @@ impl Abuse {
 struct Incoming<'a> {
     peer: std::net::IpAddr,
     helo: &'a str,
-    envelope: &'a Envelope,
+    /// The sender as the client gave it, before SRS. SPF and DMARC judge the
+    /// domain the peer claimed; the rewritten one is this host's own, which the
+    /// peer is never authorised for.
+    original_sender: &'a str,
     received: &'a str,
     body: &'a [u8],
 }
@@ -781,7 +784,7 @@ async fn authenticate(
     let Incoming {
         peer,
         helo,
-        envelope,
+        original_sender,
         received,
         body,
     } = message;
@@ -816,7 +819,7 @@ async fn authenticate(
     let envelope_view = pigeon_auth::verify::Envelope {
         client_ip: peer,
         helo,
-        mail_from: &envelope.sender,
+        mail_from: original_sender,
         host_domain: "",
     };
 
@@ -1078,7 +1081,7 @@ impl SpoolSink {
                 Incoming {
                     peer,
                     helo: &helo,
-                    envelope: &envelope,
+                    original_sender: &original_sender,
                     received: &received,
                     body: &body,
                 },
@@ -2268,6 +2271,24 @@ mod tests {
             .filter(|id| !tmp.path().join(format!("{id}-g0.eml")).exists())
             .collect();
         assert!(lost.is_empty(), "acknowledged mail was swept: {lost:?}");
+    }
+
+    #[tokio::test]
+    async fn spf_is_judged_on_the_sender_the_peer_gave() {
+        let tmp = TempDir::new("spf-sender");
+        let (sink, _db) = queued_sink_for(
+            tmp.path(),
+            vec![test_domain("example.com", "mailbox@provider.example")],
+        );
+        let id = accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("the message should be accepted");
+
+        let spooled = std::fs::read_to_string(tmp.path().join(format!("{id}-g0.eml"))).unwrap();
+        assert!(
+            spooled.contains("smtp.mailfrom=alice@remote.test"),
+            "SPF was evaluated for another address:\n{spooled}"
+        );
     }
 
     // ------------------------------------------------------ the delivery loop
