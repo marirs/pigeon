@@ -183,7 +183,7 @@ The system must not send `250 OK` before it can recover the accepted message aft
 
 Pigeon is a relay, not a mailbox. A message body is deleted once every recipient reaches a terminal state.
 
-Delivery *metadata* — envelope, recipients, outcome, SMTP response — is retained separately with configurable retention. Without it, queue inspection and post-incident debugging are guesswork.
+Delivery *metadata* — envelope, recipients, outcome, SMTP response — is retained separately with a limited retention. Without it, queue inspection and post-incident debugging are guesswork.
 
 One consequence follows directly: because nothing is archived, `DEAD` is irreversible. The retry schedule is therefore deliberately generous (the ~5 day SMTP convention) before a message is abandoned.
 
@@ -239,6 +239,7 @@ pigeon-auth       DKIM, SPF, DMARC, ARC, SRS
 pigeon-route      routing snapshot and precedence
 pigeon-smtp       receiver state machine and delivery client
 pigeon-spool      durable spool, queue leases, retries
+pigeon-alert      when to tell the operator, and what
 pigeon-testkit    scriptable SMTP peer, fake resolver, fixtures
 pigeond           the daemon binary
 pigeon-cli        the `pigeon` binary
@@ -279,30 +280,18 @@ If either C dependency later becomes avoidable without giving something up — a
 
 ### 3.3 Runtime
 
-Initial implementation:
-
 ```text
-one pigeon process
+one pigeond process
   ├── SMTP/25 listener
   ├── SMTP/587 listener
-  ├── DNS checker
-  ├── queue scheduler
-  ├── delivery workers
-  └── local admin CLI interface
+  ├── DNS and certificate checks
+  └── queue and delivery workers
 ```
 
-The CLI may either:
-
-1. open SQLite directly for offline commands, or
-2. communicate with the running daemon through a local Unix socket for commands requiring runtime coordination.
-
-Preferred model:
-
-- read-only CLI commands may read SQLite directly
-- mutating commands use the daemon Unix socket when running
-- offline mutation is permitted only when daemon is stopped
-
-This avoids competing writers and allows runtime validation before commit.
+There is no control socket. The CLI opens SQLite itself, whether or not the
+daemon is running: SQLite serialises the writers, and every change is checked by
+building the routing snapshot it would produce before it is committed. The daemon
+looks for a new routing revision once a second and loads it.
 
 ## 4. Configuration model
 
@@ -313,7 +302,7 @@ Example:
 ```toml
 hostname = "mx1.yourserver.net"
 database = "/var/lib/pigeon/pigeon.db"
-spool = "/var/spool/pigeon"
+spool = "/var/lib/pigeon/spool"
 
 [smtp.inbound]
 listen = "0.0.0.0:25"
@@ -325,7 +314,7 @@ require_starttls = true
 
 Mail-domain configuration does not live in TOML.
 
-It lives in SQLite and is changed through `pigeon domain ...`, `pigeon sender ...`, and related commands.
+It lives in SQLite and is changed through `pigeon domain ...`, `pigeon alias ...` and the other commands.
 
 ## 5. Domain lifecycle
 
@@ -364,7 +353,7 @@ send. See `M1-SCHEMA.md` §4.
 
 ### 5.1 Startup gating
 
-Onboarding is strict: a domain reaches `ACTIVE` only by passing every required DNS check, with no manual override.
+Onboarding is strict: a domain reaches `ACTIVE` only when its MX record is seen to point at this host, with no manual override.
 
 That strictness belongs on the domain lifecycle, not on process startup. Two classes of failure are treated differently:
 
@@ -417,10 +406,10 @@ Pigeon → authenticated smarthost → recipient
 Advantages:
 
 - easier deliverability
-- works when outbound port 25 is blocked
+- submitted mail works when outbound port 25 is blocked; forwarded mail always goes direct
 - provider handles IP reputation
 
-Pigeon remains responsible for identity policy and can either DKIM-sign itself or use a configured provider signing model.
+Pigeon remains responsible for identity policy and signs with DKIM itself.
 
 ## 7. Failure philosophy
 
@@ -433,17 +422,6 @@ Pigeon follows four rules:
 
 ## 8. High availability
 
-High availability is intentionally deferred.
-
-The first stable architecture targets one authoritative node with reliable backups.
-
-A future two-node design must address:
-
-- configuration replication
-- queue ownership
-- duplicate prevention
-- DKIM key distribution
-- credential distribution
-- failover semantics
-
-Adding a second MX record alone is not considered sufficient HA design.
+Two nodes run side by side and share nothing. The operator copies the routing
+from one to the other and compares a checksum. [CLUSTER.md](CLUSTER.md) has the
+procedure and what does not carry over.

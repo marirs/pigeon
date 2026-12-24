@@ -28,23 +28,45 @@ a sender like intermittent rejection and to you like nothing at all.
 The read-mostly half: which domains are carried, where their mail goes, and
 which keys sign it.
 
+To set up the second node, install it as in the [README](../README.md#install) up
+to `srs init`, and use the first node's files instead of making new ones:
+
 ```
-# on the node you edit
-pigeon config export /tmp/routing.csv
+# on the first node
+pigeon config export /var/lib/pigeon/routing.csv
+
+# copy to the same places on the second, owned by pigeon:
+#   /var/lib/pigeon/keys/          mode 0700, files 0600
+#   /var/lib/pigeon/srs.key        mode 0600
+#   /var/lib/pigeon/routing.csv
+
+# on the second node, once pigeond has started
+pigeon import csv /var/lib/pigeon/routing.csv
+pigeon config checksum      # must match the first node's
+```
+
+An import uses the key it finds for a new domain. Copy the keys first: without
+them it makes new ones, which DNS does not publish.
+
+After a change on the first node, copy a new key if a domain was added, then:
+
+```
+pigeon import csv /var/lib/pigeon/routing.csv --replace --yes
 pigeon config checksum
-
-# copy /tmp/routing.csv and the keys directory to the other node, then
-pigeon import csv /tmp/routing.csv --replace
-pigeon config checksum      # must match
 ```
 
-The checksum covers domains, aliases, destinations and the active DKIM
-selectors. It does **not** cover the private keys, which are not in the database
-at all: two nodes with matching checksums and different key files sign
-differently, and the published DNS record matches only one of them. Copy
-`keys/` with the configuration, and copy `srs.key` too — a bounce is delivered
-to whichever node the sender's MTA picks, and a node that cannot verify the
-return path it did not issue will reject it.
+The checksum covers domains, aliases, destinations and public keys. The export
+writes each alias with the address its mail goes to, so an alias that uses the
+domain's default becomes one with a destination of its own.
+
+These are not in the export. Make the same change on both nodes: default
+destinations, sending, relays, credentials, a second Ed25519 key, and removing a
+domain.
+
+A bounce goes to whichever node the other server picks, so both need the same
+`srs.key`. One kind does not survive the change of node: the return path for a
+sender whose address is too long to encode is stored in the database of the node
+that made it, and the other refuses the bounce.
 
 There is deliberately no replication protocol. One would mean a listener, an
 authentication scheme and a conflict rule for simultaneous edits: three new

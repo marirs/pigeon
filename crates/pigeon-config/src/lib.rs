@@ -245,8 +245,7 @@ impl Default for Inbound {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submission {
-    /// Absent means submission is not served at all, which is the Milestone 1
-    /// state: the listener arrives in Milestone 7.
+    /// Absent means submission is not served at all.
     #[serde(default)]
     pub listen: Option<SocketAddr>,
 

@@ -57,7 +57,7 @@ To restore:
 ```bash
 systemctl stop pigeond
 mv /var/lib/pigeon/pigeon.db /var/lib/pigeon/pigeon.db.damaged
-cp /var/backups/pigeon-2026-09-01.db /var/lib/pigeon/pigeon.db
+cp /root/pigeon-2026-09-01.db /var/lib/pigeon/pigeon.db
 chown pigeon:pigeon /var/lib/pigeon/pigeon.db
 sudo -u pigeon pigeon verify /var/lib/pigeon/pigeon.db
 systemctl start pigeond
@@ -100,27 +100,35 @@ result.
 This is the one loss no backup of the database covers, because the private keys
 are not in it.
 
-Mail keeps flowing. It arrives unsigned or signed with a key whose record no
-longer matches, which means DMARC failures at every receiver that checks — so it
-lands in spam, gradually, without an error anywhere.
+The daemon does not start while the database names a key that is not there. If a
+different key is in its place, `pigeon domains check` says so for each domain.
+
+Restore the keys directory if there is any copy of it:
 
 ```bash
-pigeon domains check     # reports "publishes a different key" per domain
+cp -r keys/. /var/lib/pigeon/keys/
+chown -R pigeon:pigeon /var/lib/pigeon/keys
+chmod 0700 /var/lib/pigeon/keys && chmod 0600 /var/lib/pigeon/keys/*
 ```
 
-The recovery is a new key per domain and a new DNS record for each. There is no
-shortcut:
+If there is none, every domain needs a new key and a new DNS record. Export the
+routing first, because removing a domain deletes it:
 
 ```bash
-pigeon domain remove example.com --yes    # keeps the aliases? No — see below
+systemctl stop pigeond
+pigeon config export /var/lib/pigeon/routing.csv
+pigeon domain show example.com              # note its default, sending and relay
+pigeon domain remove example.com --yes      # and each other domain
+pigeon import csv /var/lib/pigeon/routing.csv
+systemctl start pigeond
+pigeon domain check example.com             # prints the record to publish
 ```
 
-**Do not do that.** Removing a domain deletes its routing. Instead, generate a
-new key by adding the domain fresh on a scratch database to see the record
-format, or restore the keys directory from a backup you took separately.
+Then set the default destination, sending, the relay and the grants again. The
+export has none of those.
 
 This is why `pigeon backup` prints a line about the keys directory every time it
-runs. Copy it, and keep it somewhere the database backup is not.
+runs.
 
 ---
 
@@ -130,22 +138,24 @@ runs. Copy it, and keep it somewhere the database backup is not.
 pigeon config checksum     # on each
 ```
 
-Different checksums mean different routing, which shows up to senders as
-intermittent rejection — one MX accepts an address the other refuses.
+Different checksums mean different routing, different domains or different DKIM
+keys. Senders see the first as intermittent rejection: one node accepts an
+address the other refuses.
 
 ```bash
 # on the node you trust
 pigeon config export /tmp/routing.csv
 
 # on the other
-pigeon import csv /tmp/routing.csv --replace
+pigeon import csv /tmp/routing.csv --replace          # shows what it would remove
+pigeon import csv /tmp/routing.csv --replace --yes
 pigeon config checksum      # now identical
 ```
 
-`--replace` removes aliases and the catch-all on the imported domains before
-applying, which is what makes the two nodes converge rather than accumulate.
-Check the plan it prints before confirming: it is the one command here that can
-delete routing.
+`--replace` removes the aliases and catch-all of the domains in the file before
+it adds them back. A domain that is not in the file is left alone. If the
+checksums still differ, compare `pigeon domains` and `pigeon domain check` on
+both.
 
 ---
 
@@ -156,7 +166,7 @@ half-configured is worse than not running, so it refuses rather than degrading.
 
 | Message | Cause |
 |---|---|
-| `PIGEON_CONFIG is unset` | no configuration file named |
+| `PIGEON_CONFIG` is not set | no configuration file named |
 | `… is 0755; it must be 0700` | a directory holding secrets is too permissive |
 | `DKIM key for … cannot be read` | key file missing or unreadable by the daemon's user |
 | `alerts.identity is … on a domain this host carries` | an alert about that domain could not be sent |
@@ -170,9 +180,9 @@ half-configured is worse than not running, so it refuses rather than degrading.
 
 If the host is gone and you have the database and keys backups:
 
-1. Install as in [DEPLOY.md](DEPLOY.md), through step 2.
+1. Install as in the [README](../README.md#install), steps 1 and 2, without `srs init`.
 2. Restore `pigeon.db` and the `keys/` directory. Restore `srs.key` too, or
-   bounces for mail already in flight will not verify.
+   bounces for mail already in flight are refused. Make `pigeon` the owner.
 3. `pigeon verify`, then start.
 4. `pigeon domains check` — the MX records still point at the old address if the
    address changed, and that is a `FATAL` finding with the record to publish.

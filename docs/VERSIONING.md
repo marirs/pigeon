@@ -28,7 +28,7 @@ increments only on a major change to that output.
 
 Everything above applies from 1.0. Until then the version is `0.x` and the
 promises are weaker in exactly one way: a minor version may make a breaking
-change, and the release notes will say so at the top rather than in a footnote.
+change, and the release notes say so at the top rather than in a footnote.
 The database migration policy below holds from now, because a database is not
 something an operator can re-derive.
 
@@ -47,8 +47,7 @@ something an operator can re-derive.
 
 **There are no down migrations.** A rollback that restores a schema cannot
 restore the data a forward migration transformed, and one that pretends to is
-worse than none — the pre-migration backup is the rollback, and it is honest
-about what it costs.
+worse than none. The pre-migration backup is the rollback.
 
 **An older binary refuses a newer database.** It does not guess at a schema it
 does not know, and it says which version it found and which it supports. The
@@ -82,6 +81,7 @@ What Pigeon is built and tested against.
 | **Linux** | x86-64, aarch64 | what CI runs; the packaged systemd unit targets this |
 | **macOS** | development only | it builds and the tests pass; nothing about it is deployed or measured |
 | **Windows** | no | privilege dropping, `statvfs` and the unit file are all POSIX |
+| **Release binaries** | glibc 2.31 and later | Debian 11, Ubuntu 20.04, RHEL 9 |
 | **SQLite** | bundled | compiled from vendored source, so there is no system version to skew |
 | **TLS** | rustls with `ring` | OpenSSL, native-tls and `aws-lc-rs` are refused by `deny.toml` |
 | **SMTP** | RFC 5321, 5322, 3207, 4954 | plus DKIM 6376, ARC 8617, SPF 7208, DMARC 7489, DSN 3464, SRS |
@@ -96,7 +96,7 @@ and 1.88 is what the dependency graph currently requires.
 - **Log lines.** Structured fields are for humans and for grep, not for parsing.
   Use `--json` or the metrics endpoint.
 - **Metric names**, until 1.0. They are read from the database per scrape, and
-  the set will grow.
+  the set can grow.
 - **Internal crate boundaries.** The twelve crates are one unit, versioned
   together, and none is published to crates.io.
 - **The spool file format.** It is the message as it will be transmitted; what

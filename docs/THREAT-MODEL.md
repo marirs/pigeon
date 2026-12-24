@@ -55,15 +55,16 @@ lost mail. Wants to not lose mail while making a mistake.
 | Threat | Defence | Where |
 |---|---|---|
 | Open relay | recipients must be carried; submission requires authentication and a grant | `pigeon-smtp/tests/relay.rs` |
-| Sending as somebody else | per-identity grants, checked on the envelope **and** the `From:` header | `pigeond/src/submission.rs` |
+| Sending as somebody else | per-identity grants, checked on the envelope and on the `From:` and `Sender:` headers | `pigeond/src/submission.rs` |
 | Credential guessing | Argon2id, a three-attempt budget per connection, unknown users cost a verification | `pigeon-auth/src/credential.rs` |
 | Credential theft in transit | `AUTH` refused and unadvertised without TLS | `pigeon-smtp/src/session.rs` |
+| Credential theft by a false relay | a relay's certificate is verified before the login | `pigeon-smtp/src/tls.rs` |
 | Credential theft at rest | only Argon2id hashes are stored; relay secrets are files outside the database | schema, `pigeon-config` |
 | Message smuggling | bare CR/LF converted once before signing; NUL refused | `pigeon-auth/src/normalize.rs` |
 | Header injection | CRLF refused in every value that reaches a header | `pigeon-smtp/src/command.rs` |
 | STARTTLS command injection | every buffered byte discarded and the session reset at upgrade | `pigeon-smtp/src/server.rs` |
 | TLS downgrade, outbound | once a peer advertises STARTTLS, a failure defers rather than sending plaintext | `pigeon-smtp/src/client.rs` |
-| Resource exhaustion | per-address connection cap, per-connection command cap, session lifetime, message size, recipient cap, disk floor | `pigeon-smtp/src/server.rs` |
+| Resource exhaustion | per-address connection cap, per-connection command cap, session lifetime, handshake timeout, message size, a shared limit on bodies in memory, recipient cap, disk floor | `pigeon-smtp/src/server.rs` |
 | Directory harvesting | refusals counted cumulatively against a budget | `pigeon-smtp/src/session.rs` |
 | Mail loops | trace-hop limit inbound, self-address detection at delivery | `pigeond/src/main.rs` |
 | Bounce forgery | SRS tags compared in constant time | `pigeon-auth/src/srs.rs` |
@@ -81,22 +82,32 @@ signs and re-emits every message. Anyone with the spool directory has the mail
 currently in flight. End-to-end encryption is the sender's business and Pigeon
 neither adds nor removes it.
 
-**Outbound TLS is unauthenticated.** Certificates are not verified on delivery:
+**TLS to a recipient's mail server is unauthenticated.** Certificates are not verified there:
 without DANE or MTA-STS there is no authenticated name to check, and verifying
 against public roots fails on a large share of real mail servers. What this buys
 is protection from a passive observer, not from an active one. An attacker who
-can redirect traffic *and* terminate TLS can read forwarded mail.
+can redirect traffic *and* terminate TLS can read forwarded mail. A relay is
+different: it has a name the operator gave, and its certificate has to match.
 
 **Nothing defends against a hostile resolver.** DNSSEC validation is not
 performed. A resolver that lies about MX records redirects mail; the loop check
 and the queue's classification limit the damage but do not prevent it. Run a
 resolver you trust.
 
+**A failed DMARC check is recorded, not enforced.** Mail that fails the policy of
+its claimed sender is forwarded with the verdict in `Authentication-Results`, and
+the destination decides. Pigeon can therefore carry forged mail to your mailbox,
+and its reputation there suffers for it.
+
+**An `Authentication-Results` header that uses this host's name is not removed**
+from incoming mail. A receiver that trusts this host's results could read a forged
+one. Pigeon's own is the topmost.
+
 **Spam filtering is not included.** The scanner hook runs whatever the operator
 already has; with nothing configured, content is not examined at all.
 
 **A compromised credential can send until it is noticed.** The rate limit bounds
-volume per hour, and grants bound identity, but nothing detects that a
+recipients per hour, and grants bound identity, but nothing detects that a
 legitimate application has started behaving differently.
 
 **The alert channel shares a failure domain with the thing it monitors.** Email
@@ -105,8 +116,8 @@ alerts stop arriving and the silence looks exactly like health. `pigeon health`
 and the exit codes are the authoritative signal.
 
 **One host is one host.** A compromise of the machine is a compromise of every
-domain on it, including the DKIM keys. Milestone 8's second node is about
-availability and does not change this.
+domain on it, including the DKIM keys. A second node is about availability and
+does not change this.
 
 ---
 

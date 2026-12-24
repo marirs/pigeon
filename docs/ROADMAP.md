@@ -6,12 +6,7 @@ This roadmap prioritises correctness and mail reliability over feature breadth.
 
 ## Status
 
-**Implementation complete, external acceptance pending.**
-
-Every milestone below is implemented at `318f9e3`: 722 tests, clippy and
-`cargo deny` clean, CI green. One box is unticked on purpose — certificate
-*issuance* is delegated to an external ACME client, and that is a design
-decision rather than a gap.
+Every milestone below is built. There has been no release.
 
 What has **not** happened is a run against real providers. Nothing here is
 evidence that Gmail, Outlook, Yahoo, Fastmail or Proton accept what this host
@@ -21,8 +16,20 @@ sender. Those questions cannot be answered from inside the test suite, and the
 suite passing does not bear on them.
 
 Until [ACCEPTANCE.md](ACCEPTANCE.md) has been run and its artifacts attached to
-a tag, the accurate description of any release is *implementation complete,
-externally unvalidated* — not *production ready*.
+a tag, no release is described as production ready.
+
+### Not built
+
+- Enforcing DMARC: refusing mail that fails a sender's `p=reject` policy
+- Removing `Authentication-Results` headers that claim this host's name
+- Sending forwarded mail and delivery reports through a relay
+- Trying a second address when one does not answer, and IPv4 after IPv6
+- Alerts for a growing queue and a full disk
+- Limits on failed logins across connections, and on connections per IPv6 network
+- Replacing a domain's DKIM key with a command
+- Limits on what a whole domain sends, and daily limits
+- MTA-STS and DANE for delivery
+- Distribution packages
 
 ---
 
@@ -344,7 +351,7 @@ Backup deserves specific attention. DKIM private keys are the only state that ca
 - [x] upstream smarthost delivery
 - [x] per-domain outbound mode
 - [x] outbound queue and bounce processing
-- [x] per-principal and per-domain rate limits
+- [x] per-principal rate limits
 - [x] anti-open-relay integration suite — the unauthenticated half landed in
       Milestone 0; the authenticated half is `pigeon-smtp/tests/relay.rs`
 - [x] optional CLI send for diagnostics
@@ -401,8 +408,8 @@ Adding a second MX record alone is not a high-availability design.
 - [x] recovery guide
 - [x] compatibility matrix
 - [x] tagged release artefacts
-- [x] checksums and signatures
-- [x] package publishing — GitHub releases with signed checksums, plus the
+- [x] checksums, and signatures when a signing key is configured
+- [x] package publishing — GitHub releases with checksums, plus the
       packaged systemd unit and Dockerfile. Distribution packages (deb, rpm,
       Homebrew) are deliberately not attempted from here: each one is a
       packaging policy to keep current, and a stale package is worse than none

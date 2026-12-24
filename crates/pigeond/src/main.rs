@@ -136,8 +136,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(5 * 24 * 60 * 60);
 /// the process rather than being discovered one message at a time. A missing
 /// SRS ring means every forwarded message loses its return path; a `rewrite_from`
 /// domain with no usable key means every message for it would have to be
-/// refused at delivery, after acceptance — which is the outcome R-4 exists to
-/// avoid, arrived at from the other side.
+/// refused at delivery, after the sender was told it was accepted.
 fn build_auth(
     started: &startup::Started,
     snapshot: pigeon_route::Snapshot,
@@ -226,8 +225,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 ///
 /// Every failure is a *local* configuration question, so none of them is
 /// tolerated: a `rewrite_from` domain with no usable key would have to have
-/// every one of its messages refused after acceptance, which is the outcome
-/// R-4 exists to avoid reached from the other side.
+/// every one of its messages refused after acceptance.
 fn load_keys(
     snapshot: &pigeon_route::Snapshot,
     checked: &pigeon_config::Checked,

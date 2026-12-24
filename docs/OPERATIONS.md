@@ -64,8 +64,8 @@ reviving it would deliver a message whose sender was told it failed.
 ## Backups
 
 ```
-pigeon backup /var/backups/pigeon-$(date +%F).db
-pigeon verify /var/backups/pigeon-2026-09-02.db
+pigeon backup /var/lib/pigeon/backup.db
+pigeon verify /var/lib/pigeon/backup.db
 ```
 
 `backup` uses SQLite's own backup API rather than copying the file: a `cp` taken
@@ -77,7 +77,11 @@ is a hope.
 **The DKIM private keys are not in the database.** They are the only state no
 backup of it restores: without them every domain needs a new key and a new DNS
 record, published by hand, while mail is failing DMARC. Back up the keys
-directory as well, and keep it somewhere the database backup is not.
+directory as well, and keep it somewhere the database backup is not. `srs.key` is
+the third thing to keep: without it, bounces for mail already sent are refused.
+
+The command writes where the `pigeon` user can, and does not replace a file. Move
+each copy off the server, then delete it there.
 
 To restore: stop the daemon, put the database back, put the keys back, run
 `pigeon verify`, then start it. `verify` distinguishes the two failures that
@@ -88,8 +92,8 @@ is a downgrade, which needs a different binary rather than a restore.
 
 ## Disk
 
-Acceptance stops when the spool filesystem has less than 256 MB free: the
-connection is refused with `452` and the sender keeps the message. Accepting
+Acceptance stops when the spool filesystem has less than 256 MB free: the sender
+gets `452` and keeps the message, on both ports. Accepting
 mail and then failing to write it is the same outage with a lost message on the
 end of it.
 
@@ -97,6 +101,14 @@ end of it.
 message until every recipient is terminal, so the working set is roughly
 "messages in flight × their size", and the queue's five-day horizon bounds how
 long a stuck destination can accumulate.
+
+---
+
+## Memory
+
+A message is held in memory while it arrives. Bodies over 256 KB share 125 MB
+between both ports, and a message that does not fit gets `452` and is sent again
+later.
 
 ---
 
@@ -143,7 +155,7 @@ host that is being debugged rather than on one that is working.
 
 ```
 systemctl stop pigeond      # drains: stops accepting, then finishes what is in flight
-install -m0755 pigeond /usr/local/bin/pigeond
+install -m0755 pigeond pigeon /usr/local/bin/
 systemctl start pigeond     # migrates the database forwards, then serves
 ```
 
@@ -158,8 +170,7 @@ supported**: an older binary refuses a database written by a newer one rather
 than guessing at a schema it does not know. Keep the pre-upgrade backup until
 the new version has run for a while.
 
-A rolling upgrade across two hosts is Milestone 8's subject; on one host the
-window above is the whole story.
+For two hosts, see the [rolling upgrade](CLUSTER.md#rolling-upgrade).
 
 ---
 

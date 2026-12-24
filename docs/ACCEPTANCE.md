@@ -5,9 +5,8 @@ believe it does. This document is the one procedure that produces evidence of
 what **other people's mail systems** think of it, which is a different question
 and the only one that decides whether the software works.
 
-Status at the time of writing: **implementation complete, external acceptance
-pending.** No production claim is made about a release until a run of this
-procedure passes and its artifacts are attached to the tag.
+No run of it is on record. No production claim is made about a release until a
+run passes and its artifacts are attached to the tag.
 
 ---
 
@@ -113,10 +112,14 @@ this host's record of sending it. Get the spool id from the daemon log or
 
 The one that has to be provoked deliberately, because nothing generates it on
 its own. From a provider account, send to the forwarding address for a
-destination that will **reject after acceptance** — a mailbox that is full, has
-been deleted, or is over quota. A rejected-at-RCPT destination does not test
-this: the point is a bounce that arrives later, by mail, addressed to the SRS
-return path this host issued.
+destination that **rejects after acceptance**: a mailbox that is full, or a
+mailing list or forwarder in front of one that no longer exists. A destination
+that refuses at `RCPT` does not test this, because Pigeon writes that report
+itself. The point is a bounce that arrives by mail, addressed to the SRS return
+path this host issued.
+
+Do it once from an ordinary address and once from a sender with a long one, such
+as a newsletter: those take the two different return path formats.
 
 Then, at the *original sender's* mailbox, the bounce should arrive:
 

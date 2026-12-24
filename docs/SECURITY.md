@@ -1,214 +1,63 @@
-# Security Model
+# Security
 
-## Security objectives
+What Pigeon does to protect mail, keys and credentials. The [threat model](THREAT-MODEL.md) says who it defends against and what it does not cover.
 
-Pigeon must protect:
+## Not an open relay
 
-- mail confidentiality in transit
-- DKIM private keys
-- SMTP submission credentials
-- relay credentials
-- routing configuration
-- queued message contents
-- database integrity
+Port 25 accepts a message only for a domain that is active here, and only for an address that domain's rules accept. Anything else is refused while the sender is connected.
 
-And must prevent:
+Port 587 sends to any address, and only for an application that has logged in over TLS and been granted the address it writes as.
 
-- open relay
-- unauthorized sender impersonation
-- alias manipulation
-- mail loss
-- credential leakage
-- path traversal through spool metadata
-- queue replay
-- command injection
-- SQL injection
-- DNS validation confusion
-- unsafe configuration activation
+Both are covered by `crates/pigeon-smtp/tests/relay.rs`: local and remote recipients, with and without a login, with and without a grant.
 
-## Threat model
+## Encryption in transit
 
-Assume:
+- Port 25 offers STARTTLS when a certificate is configured, and accepts mail without it, as mail servers have to.
+- Port 587 accepts no login before STARTTLS. That cannot be turned off.
+- Delivery uses TLS whenever the other server offers it. If the handshake then fails, the message waits. It is not sent in the clear.
+- A relay's certificate is verified before Pigeon logs in. The certificate of a recipient's mail server is not, because few have one that could be.
+- TLS is rustls. No build contains OpenSSL.
 
-- arbitrary internet hosts can connect to TCP/25
-- attackers can send malformed SMTP and MIME
-- attackers can spoof sender headers
-- DNS may be temporarily inconsistent
-- authenticated credentials can be stolen
-- disk can fill
-- process can crash between operations
-- remote SMTP servers can behave incorrectly or maliciously
+## Passwords and keys
 
-## Open relay prevention
+Application passwords are random, shown once, and stored as Argon2id hashes. A wrong password and an unknown user take the same time.
 
-This is a release-blocking property.
+Relay passwords and DKIM and SRS keys are files, outside the database, in directories only Pigeon's user can read. The daemon does not start when the permissions are wider: 0700 for a directory and 0600 for a file. No command prints a private key, and none is logged.
 
-Inbound TCP/25 may only accept recipients belonging to an ACTIVE inbound-enabled Pigeon domain and a valid alias/catch-all route.
+A backup of the database holds no key. A backup of the `keys` directory does, and needs the same protection.
 
-Submission TCP/587 may relay arbitrary destinations only after authentication and only when sender policy passes.
+## Limits
 
-Tests must cover combinations of:
+| What | Limit |
+|---|---|
+| connections at once, on each port | 256, and 20 from one address |
+| commands in one connection | 2000 |
+| recipients of one message | 100 |
+| size of one message | 50 MB |
+| message bodies held in memory | 125 MB for both ports together; past that, large messages get `452` |
+| logins in one connection | 3 |
+| recipients an application may send to | 500 an hour, 50 at once |
+| free disk | below 256 MB, mail gets `452` |
 
-```text
-unauthenticated + local recipient
-unauthenticated + remote recipient
-authenticated + unauthorized sender
-authenticated + authorized sender
-local sender + remote recipient
-remote sender + remote recipient
-```
+Only the sending limit can be configured, as `messages_per_hour` and `burst`. Refused recipients count against a budget, which slows down guessing addresses.
 
-## TLS
+## Files and privileges
 
-Submission:
+Spool files are named by Pigeon and never from an address. SQL is always parameterised, and foreign keys are on.
 
-- STARTTLS required by default
-- no password authentication before TLS
-- modern TLS configuration
-
-Inbound MTA:
-
-- opportunistic STARTTLS initially
-- strict transport policies may be supported later
-
-## Passwords
-
-Submission passwords:
-
-- high entropy
-- shown once
-- stored using an appropriate password hash
-- constant-time comparison where applicable
-- revocable
-- rotatable
-
-## Relay secrets
-
-Avoid storing cleartext upstream relay passwords in normal SQLite rows.
-
-Preferred options:
-
-1. protected secret file referenced by identifier
-2. OS secret facility
-3. encrypted secret store with machine-held key
-
-## DKIM keys
-
-Permissions:
-
-```text
-owner: pigeon service account
-mode: 0600
-```
-
-Private keys are never printed by normal CLI commands.
-
-Backups containing private keys must be protected.
-
-## SQLite
-
-- parameterized queries only
-- foreign keys enabled
-- migrations transactional where possible
-- filesystem permissions restrictive
-- integrity check command
-- no SQL constructed from email addresses/domain strings
-
-## Spool
-
-Spool filenames are generated identifiers, never raw sender/recipient text.
-
-Messages should be created with restrictive permissions.
-
-All path resolution stays inside configured spool roots.
-
-## Privileges
-
-Binding TCP/25 may require privilege.
-
-Preferred deployment:
-
-- systemd socket capabilities or `CAP_NET_BIND_SERVICE`
-- run Pigeon as unprivileged dedicated user
-- do not run full process as root
-
-## Logging
-
-Never log:
-
-- SMTP AUTH passwords
-- relay passwords
-- DKIM private keys
-- complete sensitive message bodies
-
-Addresses and message metadata may still be sensitive and should be logged at an intentionally chosen level.
+The daemon binds its ports and then runs as an ordinary user. The systemd unit starts it as that user with one capability, for low ports, and with a read-only view of the system.
 
 ## DNS
 
-DNS output is untrusted input.
+Answers are untrusted input, and an answer that does not come is not a verdict. A domain stops accepting mail when its MX record is seen to point elsewhere, not when the lookup fails.
 
-Validation code must handle:
+## Logs
 
-- malformed records
-- huge record sets
-- multiple TXT chunks
-- CNAME behavior
-- loops
-- timeouts
-- resolver failure
+Logs hold addresses, message ids and what other servers said. They hold no passwords, keys or message text.
 
-DNS failure must not automatically deactivate a previously healthy domain unless policy explicitly requires it. Temporary DNS outage should not cause unnecessary service failure.
+## Checks on every change
 
-## Rate limits
-
-Inbound:
-
-- connections/IP
-- commands/connection
-- recipients/message
-- message size
-- concurrent connections
-
-Submission:
-
-- login attempts
-- messages/principal
-- recipients/principal
-- concurrent connections
-- optional daily caps
-
-## Queue safety
-
-Queue ownership uses leases.
-
-A worker may not permanently hide a message simply because it crashed while DELIVERING.
-
-Retries must be idempotent to the extent possible, while acknowledging that SMTP cannot guarantee exactly-once end-to-end delivery.
-
-## Startup validation
-
-Critical local failures stop startup:
-
-- unreadable database
-- failed migration
-- missing private key for active signing domain
-- invalid listener configuration
-- unusable spool
-- invalid TLS config for required submission
-
-Temporary external DNS issues should normally degrade checks rather than destroy runtime state.
-
-## Security release gate
-
-A stable release should not ship until:
-
-- anti-open-relay integration suite passes
-- SMTP parser fuzzing exists
-- queue crash tests pass
-- credential redaction tests pass
-- sender authorization tests pass
-- dependency audit passes
-- threat model reviewed
+CI runs the tests, `cargo deny` for advisories, licences and banned crates, and checks that no TLS library but rustls is linked. The SMTP parsers, the MIME parser and the DNS handling have fuzz targets in `fuzz/`.
 
 ---
 
@@ -229,7 +78,7 @@ What to expect:
   vendor with a rota; if you have not heard back in a week, send it again.
 - **An assessment, in the open, of what it means.** Including "this is a
   problem and here is why it is not being fixed yet", which is sometimes the
-  honest answer for a project at this stage.
+  answer for a project at this stage.
 - **A fix and a release** for anything in the "defended" column of
   [THREAT-MODEL.md](THREAT-MODEL.md), which is the list this project claims to
   hold.

@@ -19,6 +19,7 @@ These parse or process bytes an attacker controls. They get the most attention.
 | `mail-auth` | DKIM, ARC, SPF and DMARC | writing these is writing four specifications and their errata; not a trade worth making |
 | `mail-parser` | MIME, for the parts `mail-auth` needs | comes with `mail-auth` |
 | `rustls` + `tokio-rustls` | TLS | the alternative is OpenSSL, which `deny.toml` refuses |
+| `rustls-native-certs` | the system's root certificates, for verifying a relay | a bundled list, out of date between releases |
 | `rusqlite` (bundled SQLite) | the database | bundled rather than system: no version skew, one C dependency with no build-time discovery |
 | `hickory-resolver` | DNS | needed for MX, TXT and PTR; the same resolver `mail-auth` uses, so "what did Pigeon ask DNS?" has one answer |
 | `clap` | the CLI's argument parsing | only reachable from an operator's own shell |
