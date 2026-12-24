@@ -245,8 +245,7 @@ impl Default for Inbound {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submission {
-    /// Absent means submission is not served at all, which is the Milestone 1
-    /// state: the listener arrives in Milestone 7.
+    /// Absent means submission is not served at all.
     #[serde(default)]
     pub listen: Option<SocketAddr>,
 
@@ -254,7 +253,8 @@ pub struct Submission {
     #[serde(default = "yes")]
     pub require_starttls: bool,
 
-    /// Messages one application may submit per hour. Zero disables the limit.
+    /// Messages one application may submit per hour, counting one for each
+    /// recipient. Zero disables the limit.
     ///
     /// Per principal rather than per connection: the credential is the thing
     /// that gets compromised, and a limit on connections is one a compromised

@@ -187,6 +187,40 @@ async fn pigeons_own_signature_verifies_against_the_message_it_sent() {
 }
 
 #[tokio::test]
+async fn a_submitted_message_leaves_with_a_signature_that_verifies() {
+    let pair = KeyPair::generate(2048).unwrap();
+    let stub = TxtStub::with_key(
+        &pigeon_auth::dkim::record_name(SELECTOR, DOMAIN),
+        &pair.txt_record(),
+    );
+    let pipeline = Pipeline::new(pigeon_testkit::dns::offline_verifier(), DOMAIN);
+    let signing = SigningKey::from_pkcs8_pem(pair.private_pem(), DOMAIN, SELECTOR).unwrap();
+
+    let sent = pipeline
+        .originate(MESSAGE, RECEIVED, std::slice::from_ref(&signing))
+        .unwrap();
+    let parsed = AuthenticatedMessage::parse(sent.as_bytes()).unwrap();
+    let results = MessageAuthenticator::new_system_conf()
+        .unwrap()
+        .verify_dkim(Parameters {
+            params: &parsed,
+            cache_txt: Some(&stub),
+            cache_mx: None::<&TxtStub>,
+            cache_ptr: None::<&TxtStub>,
+            cache_ipv4: None::<&TxtStub>,
+            cache_ipv6: None::<&TxtStub>,
+        })
+        .await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].result(), &DkimResult::Pass);
+
+    assert!(
+        pipeline.originate(MESSAGE, RECEIVED, &[]).is_err(),
+        "a message with no key to sign it was sent anyway"
+    );
+}
+
+#[tokio::test]
 async fn the_arc_set_verifies_against_the_message_it_sent() {
     // The seal's half of the same property, and the one that needed this
     // harness most: the ARC-Message-Signature covers the outbound form —

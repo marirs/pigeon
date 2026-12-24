@@ -247,7 +247,8 @@ fn header_columns(header: &[String]) -> Result<Columns, (ConflictKind, String)> 
         return Err((
             ConflictKind::MissingHeader,
             format!(
-                "a header row naming `address` and `destination` is required, and this                  file's first row is {}. Columns are matched by name, so their order does                  not matter.",
+                "a header row naming `address` and `destination` is required, and this file's \
+                 first row is {}. Columns are matched by name, so their order does not matter.",
                 if unknown.is_empty() {
                     "empty".to_string()
                 } else {

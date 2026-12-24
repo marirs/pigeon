@@ -151,24 +151,6 @@ pub fn too_many_recipients() -> Reply {
     Reply::line(452, "Too many recipients")
 }
 
-/// The sender cannot be given a working return path.
-///
-/// Permanent, and refused at `RCPT` rather than after the message is accepted
-/// (`M2-DESIGN.md` R-4). Forwarding rewrites the envelope sender so bounces can
-/// find their way home, and RFC 5321 caps a local part at 64 octets — a long
-/// enough original sender does not fit. Discovering that after `250` would
-/// leave a message that can neither be forwarded nor bounced.
-///
-/// Refusing before acceptance leaves the DSN to the upstream MTA, which still
-/// has the message and a relationship with its sender. Pigeon generating one
-/// would be generating mail, which needs the Milestone 3 queue to be safe.
-///
-/// The text says what is wrong without saying how long the limit is or what the
-/// rewritten form looks like: reply text is attacker-visible.
-pub fn sender_cannot_be_rewritten() -> Reply {
-    Reply::line(550, "Sender address too long to forward")
-}
-
 /// The connection has asked for enough.
 ///
 /// `421` rather than a permanent code: the sender has done nothing
@@ -266,6 +248,17 @@ pub fn message_rejected() -> Reply {
     Reply::line(550, "Message rejected")
 }
 
+/// The message fails its `From:` domain's own `p=reject`.
+///
+/// Says why, unlike [`message_rejected`]: the policy is public, and a sender
+/// whose DNS is wrong has only this text to find that out from.
+pub fn dmarc_rejected() -> Reply {
+    Reply::line(
+        550,
+        "5.7.1 Rejected by the DMARC policy of the domain in the From header",
+    )
+}
+
 /// Too many trace headers: the message appears to be looping.
 ///
 /// Permanent, because a message going round in circles will do so again on
@@ -285,6 +278,13 @@ pub fn tls_not_available() -> Reply {
 /// Temporary failure. The client should retry, and the message is not lost.
 pub fn temporary_failure() -> Reply {
     Reply::line(451, "Requested action aborted: local error in processing")
+}
+
+pub fn too_busy() -> Reply {
+    Reply::line(
+        452,
+        "4.3.1 Receiving too many large messages, try again later",
+    )
 }
 
 pub fn timeout() -> Reply {

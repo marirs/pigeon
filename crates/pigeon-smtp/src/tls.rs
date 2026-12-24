@@ -32,6 +32,9 @@ pub enum TlsError {
     #[error("the TLS certificate {path} contains no certificates")]
     EmptyChain { path: PathBuf },
 
+    #[error("this system has no trusted root certificates; install its ca-certificates package")]
+    NoRoots,
+
     /// The pair does not go together, which TLS itself refuses to serve.
     #[error("the TLS certificate and private key do not match: {0}")]
     Mismatch(String),
@@ -183,6 +186,43 @@ pub fn outbound() -> Arc<rustls::ClientConfig> {
     // this client cannot follow.
     config.alpn_protocols.clear();
     Arc::new(config)
+}
+
+/// The client configuration for a smarthost this host logs in to.
+///
+/// The certificate has to chain to one of the operating system's roots and to
+/// name the host. Anybody who can redirect the connection could otherwise
+/// answer it with a certificate of their own and be sent the password.
+///
+/// Built once: the system's roots are read from disk, and a delivery is no
+/// place to do that repeatedly. Only success is kept, so installing the missing
+/// `ca-certificates` package works without a restart.
+pub fn verified() -> Result<Arc<rustls::ClientConfig>, TlsError> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(Arc::clone(config));
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _) =
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if added == 0 {
+        return Err(TlsError::NoRoots);
+    }
+    Ok(Arc::clone(CONFIG.get_or_init(|| verified_against(roots))))
+}
+
+/// [`verified`], trusting only the given roots.
+pub fn verified_against(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    )
 }
 
 /// Accepts any certificate, and says so in its name.

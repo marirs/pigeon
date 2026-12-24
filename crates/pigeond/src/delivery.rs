@@ -64,8 +64,9 @@ pub enum Drained {
 pub struct DeliveryConfig<R: MxLookup> {
     pub queue: Queue,
     pub spool: pigeon_spool::Spool,
-    /// For reversing a return path into the address a report goes to.
-    pub srs: Arc<pigeon_auth::Srs>,
+    /// For turning a return path into the address a report goes to. The live
+    /// state rather than the ring alone, so a rotation reaches reports too.
+    pub runtime: Arc<crate::RuntimeState>,
     pub hostname: String,
     pub forwarding: Forwarding<R>,
     /// Bounded concurrency. Also the number of permits, and therefore the
@@ -95,7 +96,7 @@ impl Deliverer {
             let DeliveryConfig {
                 queue,
                 spool,
-                srs,
+                runtime,
                 hostname,
                 forwarding,
                 lease_seconds,
@@ -122,7 +123,7 @@ impl Deliverer {
                 housekeeping(
                     &queue,
                     &spool,
-                    &srs,
+                    &runtime.pin(),
                     &hostname,
                     now,
                     horizon_seconds,
@@ -243,7 +244,7 @@ impl Deliverer {
 async fn housekeeping(
     queue: &Queue,
     spool: &pigeon_spool::Spool,
-    srs: &pigeon_auth::Srs,
+    runtime: &crate::Runtime,
     hostname: &str,
     now: i64,
     horizon: i64,
@@ -270,7 +271,7 @@ async fn housekeeping(
 
     // Reports for whatever is owed, including anything the expiry above just
     // produced.
-    crate::notify::run_once(queue, spool, srs, hostname, now).await;
+    crate::notify::run_once(queue, spool, runtime, hostname, now).await;
 
     // Bodies whose deliveries are all terminal and whose reports are all
     // queued. Marked released before the file is removed, so a crash leaves an
@@ -284,12 +285,10 @@ async fn housekeeping(
     // Only with a listing that is known to be complete: an empty set claims
     // nothing is referenced, and sweeping on that claim deletes every queued
     // message.
-    if let Some(referenced) = crate::notify::referenced(queue).await {
-        match spool.sweep(&referenced).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(count = n, "swept spool files no message refers to"),
-            Err(e) => tracing::warn!(error = %e, "cannot sweep the spool"),
-        }
+    match sweep_orphans(queue, spool).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "swept spool files no message refers to"),
+        Err(e) => tracing::warn!(error = %e, "cannot sweep the spool"),
     }
 
     // Last, and on the settled: the record of a message outlives its body,
@@ -301,6 +300,29 @@ async fn housekeeping(
         Ok(0) => {}
         Ok(n) => tracing::info!(count = n, "removed the records of settled messages"),
         Err(e) => tracing::error!(error = %e, "cannot expire settled message records"),
+    }
+    if let Err(e) =
+        pigeon_spool::return_path::forget_expired(&conn, crate::return_path::WINDOW_SECONDS, now)
+    {
+        tracing::error!(error = %e, "cannot expire stored return paths");
+    }
+    if let Err(e) = pigeon_spool::greylist::forget_idle(&conn, retain, now) {
+        tracing::error!(error = %e, "cannot expire greylist entries");
+    }
+}
+
+/// Remove spool files no message refers to, and say how many went.
+///
+/// The listing is taken before the database is read. The other order deletes a
+/// message committed between the two.
+pub(crate) async fn sweep_orphans(
+    queue: &Queue,
+    spool: &pigeon_spool::Spool,
+) -> Result<usize, pigeon_spool::SpoolError> {
+    let settled = spool.settled().await?;
+    match crate::notify::referenced(queue).await {
+        Some(referenced) => spool.sweep(settled, &referenced).await,
+        None => Ok(0),
     }
 }
 
@@ -351,7 +373,22 @@ async fn smarthost_for(
         None => None,
     };
 
+    // A smarthost whose certificate does not verify is never logged in to: the
+    // delivery defers with the reason, and the message waits in the queue.
+    let tls = if configured.username.is_some() {
+        match pigeon_smtp::tls::verified() {
+            Ok(tls) => tls,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot verify the smarthost; delivering directly instead");
+                return None;
+            }
+        }
+    } else {
+        pigeon_smtp::tls::outbound()
+    };
+
     Some(pigeon_smtp::relay::Smarthost {
+        tls,
         host: configured.host,
         port: configured.port,
         username: configured.username,

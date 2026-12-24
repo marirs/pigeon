@@ -13,20 +13,38 @@
 
 use pigeon_dns::validate::{Expected, ExpectedDkim, Report, Severity};
 
+/// How a check records a domain going live.
+///
+/// Opening for writing is left until a domain needs it, so an account that can
+/// only read the database, such as a monitoring agent, can still run the check.
+pub type OpenForWriting<'a> = &'a dyn Fn() -> anyhow::Result<rusqlite::Connection>;
+
 /// Check one domain.
 pub fn one(
     conn: &rusqlite::Connection,
     config: &pigeon_config::Config,
     domain: &str,
     json: bool,
+    open_for_writing: Option<OpenForWriting<'_>>,
 ) -> anyhow::Result<u8> {
-    let report = run(conn, config, &[domain.to_ascii_lowercase()])?;
-    let report = report.into_iter().next().expect("one domain, one report");
+    let name = domain.to_ascii_lowercase();
+    if !pigeon_db::repo::list_domains(conn)?
+        .iter()
+        .any(|d| d.name == name)
+    {
+        return Err(pigeon_db::DbError::NoSuchDomain(name).into());
+    }
+    let (host, reports) = run(conn, config, &[name])?;
+    let report = reports.into_iter().next().expect("one domain, one report");
+    let activated = activate_ready(conn, std::slice::from_ref(&report), open_for_writing)?;
 
     if json {
-        crate::json::ok(render_json(&report));
+        let mut value = render_json(&report, &activated);
+        value["host"] = render_json(&host, &[]);
+        crate::json::ok(value);
     } else {
-        print_report(&report);
+        print_report(&report, &activated);
+        print_host(&host);
     }
     Ok(verdict(std::slice::from_ref(&report)))
 }
@@ -36,6 +54,7 @@ pub fn all(
     conn: &rusqlite::Connection,
     config: &pigeon_config::Config,
     json: bool,
+    open_for_writing: Option<OpenForWriting<'_>>,
 ) -> anyhow::Result<u8> {
     let names: Vec<String> = pigeon_db::repo::list_domains(conn)?
         .into_iter()
@@ -51,24 +70,74 @@ pub fn all(
         return Ok(crate::exit::OK);
     }
 
-    let reports = run(conn, config, &names)?;
+    let (host, reports) = run(conn, config, &names)?;
+    let activated = activate_ready(conn, &reports, open_for_writing)?;
 
     if json {
         crate::json::ok(serde_json::json!({
-            "domains": reports.iter().map(render_json).collect::<Vec<_>>(),
+            "host": render_json(&host, &[]),
+            "domains": reports.iter().map(|r| render_json(r, &activated)).collect::<Vec<_>>(),
         }));
     } else {
         for (n, report) in reports.iter().enumerate() {
             if n > 0 {
                 println!();
             }
-            print_report(report);
+            print_report(report, &activated);
         }
+        print_host(&host);
     }
     Ok(verdict(&reports))
 }
 
-/// Resolve and check, on a runtime of its own.
+/// Put every new domain whose DNS is confirmed live, and name those that went.
+///
+/// The daemon does the same on its own schedule. Doing it here means the check
+/// that reports a domain ready is also the one that starts its mail.
+fn activate_ready(
+    conn: &rusqlite::Connection,
+    reports: &[Report],
+    open_for_writing: Option<OpenForWriting<'_>>,
+) -> anyhow::Result<Vec<String>> {
+    let Some(open_for_writing) = open_for_writing else {
+        return Ok(Vec::new());
+    };
+    let domains = pigeon_db::repo::list_domains(conn)?;
+    let ready: Vec<&str> = reports
+        .iter()
+        .filter(|r| r.may_go_live())
+        .map(|r| r.domain.as_str())
+        .filter(|name| {
+            domains
+                .iter()
+                .any(|d| d.name == *name && d.status != "active" && d.status != "error")
+        })
+        .collect();
+    if ready.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let activate = || -> anyhow::Result<Vec<String>> {
+        let writable = open_for_writing()?;
+        let mut activated = Vec::with_capacity(ready.len());
+        for name in &ready {
+            if pigeon_db::repo::activate_domain(&writable, name)? {
+                activated.push(name.to_string());
+            }
+        }
+        Ok(activated)
+    };
+    // The verdict on the DNS stands whether or not this account may write, so
+    // a failure here is a note and not an error.
+    Ok(activate().unwrap_or_else(|e| {
+        eprintln!("could not mark {} live: {e}", ready.join(", "));
+        eprintln!("A running pigeond does it at its next check, within 15 minutes.");
+        Vec::new()
+    }))
+}
+
+/// Resolve and check, on a runtime of its own. Returns the report about this
+/// host, then one for each domain.
 ///
 /// The CLI is otherwise synchronous, and making it async everywhere for one
 /// command would be paying for the whole tool to look like a daemon.
@@ -76,7 +145,7 @@ fn run(
     conn: &rusqlite::Connection,
     config: &pigeon_config::Config,
     domains: &[String],
-) -> anyhow::Result<Vec<Report>> {
+) -> anyhow::Result<(Report, Vec<Report>)> {
     let expectations: Vec<(String, Expected)> = domains
         .iter()
         .map(|name| {
@@ -118,11 +187,22 @@ fn run(
         let resolver = pigeon_dns::SystemResolver::from_system()
             .map_err(|e| anyhow::anyhow!("cannot build a resolver: {e}"))?;
 
+        // The addresses the operator listed, or else the ones the host's name
+        // has. Asking the network interfaces would find private ones behind NAT.
+        let mut addresses = config.smtp.inbound.self_addresses.clone();
+        if addresses.is_empty() {
+            addresses = resolver
+                .lookup_a(&config.hostname)
+                .await
+                .unwrap_or_default();
+        }
+        let host = pigeon_dns::validate::check_host(&resolver, &config.hostname, &addresses).await;
+
         let mut reports = Vec::with_capacity(expectations.len());
         for (name, expected) in &expectations {
             reports.push(pigeon_dns::validate::check(&resolver, name, expected).await);
         }
-        Ok(reports)
+        Ok((host, reports))
     })
 }
 
@@ -151,10 +231,11 @@ fn verdict(reports: &[Report]) -> u8 {
     }
 }
 
-fn render_json(report: &Report) -> serde_json::Value {
+fn render_json(report: &Report, activated: &[String]) -> serde_json::Value {
     serde_json::json!({
         "domain": report.domain,
         "passes": report.passes(),
+        "activated": activated.contains(&report.domain),
         "findings": report.findings.iter().map(|f| serde_json::json!({
             "severity": f.severity.as_str(),
             "check": f.check,
@@ -168,9 +249,24 @@ fn render_json(report: &Report) -> serde_json::Value {
     })
 }
 
-fn print_report(report: &Report) {
+fn print_report(report: &Report, activated: &[String]) {
     println!("{}\n", report.domain);
+    print_findings(report);
+    if activated.contains(&report.domain) {
+        println!("\n  This domain is now active and accepts mail.");
+    }
+}
 
+/// The host's own findings, when there are any. They never change the verdict:
+/// reverse DNS decides how far mail from here is trusted, not whether it moves.
+fn print_host(host: &Report) {
+    if !host.findings.is_empty() || !host.unknown.is_empty() {
+        println!("\nThis host, {}\n", host.domain);
+        print_findings(host);
+    }
+}
+
+fn print_findings(report: &Report) {
     if report.findings.is_empty() && report.unknown.is_empty() {
         println!("  Everything this host needs is published.");
         return;
@@ -202,5 +298,86 @@ fn label(severity: Severity) -> &'static str {
         Severity::Error => "ERROR",
         Severity::Warning => "WARN",
         Severity::Info => "INFO",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A migrated database holding one new domain, removed when dropped.
+    struct Database(std::path::PathBuf);
+
+    impl Database {
+        fn with_new_domain(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("pigeon-check-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let database = Self(dir);
+            let path = database.path();
+            let mut conn = pigeon_db::open(&path).unwrap();
+            pigeon_db::migrate(&mut conn, &path).unwrap();
+            pigeon_db::repo::add_domain(&conn, "example.com", None).unwrap();
+            database
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            self.0.join("pigeon.db")
+        }
+
+        fn status(&self) -> String {
+            let conn = pigeon_db::open_read_only(&self.path()).unwrap();
+            pigeon_db::repo::list_domains(&conn).unwrap()[0]
+                .status
+                .clone()
+        }
+    }
+
+    impl Drop for Database {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn report(mail_exchange_confirmed: bool) -> Report {
+        Report {
+            domain: "example.com".into(),
+            mail_exchange_confirmed,
+            ..Report::default()
+        }
+    }
+
+    #[test]
+    fn a_passing_check_puts_a_new_domain_live() {
+        let database = Database::with_new_domain("live");
+        let conn = pigeon_db::open_read_only(&database.path()).unwrap();
+        let open = || Ok(pigeon_db::open(&database.path())?);
+
+        assert!(
+            activate_ready(&conn, &[report(false)], Some(&open))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(database.status(), "new", "an unconfirmed domain went live");
+
+        assert_eq!(
+            activate_ready(&conn, &[report(true)], Some(&open)).unwrap(),
+            ["example.com"]
+        );
+        assert_eq!(database.status(), "active");
+    }
+
+    #[test]
+    fn a_check_without_write_access_still_reports() {
+        let database = Database::with_new_domain("read-only");
+        let conn = pigeon_db::open_read_only(&database.path()).unwrap();
+        let denied = || anyhow::bail!("permission denied");
+
+        assert!(
+            activate_ready(&conn, &[report(true)], Some(&denied))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(database.status(), "new");
     }
 }

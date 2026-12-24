@@ -54,7 +54,42 @@ pub enum Refusal {
     NotAccepting,
 }
 
+/// Where mail this host sends on its own account goes: a report, a returned
+/// bounce, or a message one of its users submitted.
+///
+/// An address on a domain carried here follows its routing rules, because its
+/// mail exchanger is this machine and delivery refuses to connect to itself.
+/// Any other address is its own destination.
+pub fn onward(snapshot: &Snapshot, address: &str) -> Result<Vec<String>, Refusal> {
+    let parsed = Address::parse(address).map_err(|_| Refusal::NoSuchUser)?;
+    match snapshot.resolve(&parsed) {
+        Decision::UnknownDomain => Ok(vec![address.to_string()]),
+        Decision::Forward { destinations, .. } => {
+            Ok(destinations.iter().map(ToString::to_string).collect())
+        }
+        Decision::DomainNotAccepting => Err(Refusal::NotAccepting),
+        Decision::Reject { .. } | Decision::NoRoute => Err(Refusal::NoSuchUser),
+    }
+}
+
 impl Plan {
+    /// Record a decision made elsewhere, grouped under `domain`.
+    ///
+    /// For recipients that are not addresses this host routes: a return path,
+    /// where reversing it is the decision, and anywhere a submitted message is
+    /// addressed.
+    pub fn record(&mut self, address: &str, domain: &str, destinations: Vec<String>) {
+        if Address::parse(address).is_ok_and(|parsed| self.lookup(&parsed).is_none()) {
+            self.decided.push((
+                address.to_string(),
+                Resolved {
+                    domain: domain.to_ascii_lowercase(),
+                    destinations,
+                },
+            ));
+        }
+    }
+
     /// Route one recipient and record the result.
     ///
     /// The address is stored as the sender wrote it, because that is what a
@@ -187,12 +222,6 @@ impl Group {
     ///
     /// Every original recipient is kept on the merged row, so a failure is
     /// reported against each address the sender actually wrote.
-    /// The same, for the submission path, which builds a group directly from
-    /// the recipients an authenticated client named.
-    pub fn add_destination_public(&mut self, address: &str, from: usize) {
-        self.add_destination(address, from)
-    }
-
     fn add_destination(&mut self, address: &str, from: usize) {
         let parsed = Address::parse(address).ok();
 

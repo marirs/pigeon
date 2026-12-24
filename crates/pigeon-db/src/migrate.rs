@@ -80,6 +80,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "freeze",
         sql: include_bytes!("../migrations/0007_freeze.sql"),
     },
+    Migration {
+        version: 8,
+        name: "stored-return-path",
+        sql: include_bytes!("../migrations/0008_stored_return_path.sql"),
+    },
 ];
 
 /// What a run did.
@@ -315,8 +320,12 @@ fn back_up(conn: &Connection, db_path: &Path, from: u32) -> Result<PathBuf, DbEr
         // SQLite's Backup API, not a file copy: a copy taken while a WAL exists
         // is not a consistent database, and the failure shows up as corruption
         // at the moment it is needed.
-        conn.backup(rusqlite::MAIN_DB, &path, None)
-            .map_err(DbError::Sqlite)?;
+        conn.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .map_err(DbError::Sqlite)?;
 
         // fsync the file and its directory. An unflushed backup is indistinguishable
         // from a real one until the power goes out, which is one of the times it
@@ -432,6 +441,7 @@ mod tests {
                 "schema_migration",
                 "sender_identity",
                 "setting",
+                "stored_return_path",
             ]
         );
 
@@ -479,6 +489,8 @@ mod tests {
                 "principal_grant_by_domain",
                 "principal_grant_domain_wide",
                 "principal_grant_identity",
+                // Retention, by age again.
+                "stored_return_path_by_age",
             ]
         );
 

@@ -238,14 +238,16 @@ pub enum PipelineError {
     #[error("the rewritten From: address is not usable: {0}")]
     InvalidRewrite(String),
 
-    /// R-8, and the one failure that must not be forwarded.
+    /// R-8, and the one failure that must not be sent.
     ///
     /// A rewritten `From:` sent unsigned fails DMARC on a domain Pigeon
     /// controls, which is strictly worse than not rewriting: it turns a message
     /// that would have been delivered on the original signature into one
     /// refused on Pigeon's own identity.
-    #[error("a rewritten From: could not be signed: {0}")]
-    UnsignedRewrite(String),
+    ///
+    /// A message submitted here is held to the same rule.
+    #[error("the message could not be signed: {0}")]
+    Unsigned(String),
 }
 
 /// What to do with the `From:` header.
@@ -366,6 +368,28 @@ impl Pipeline {
         }
     }
 
+    /// Prepare a message that starts at this host: trace header, then a DKIM
+    /// signature by the author's domain.
+    ///
+    /// Nothing is verified and nothing is sealed. SPF, DKIM and ARC describe
+    /// what a *previous* hop did, and a message from this host's own user has
+    /// none. Publishing a verdict here would record an SPF failure for the
+    /// user's own address, since a laptop is never an authorised sender.
+    ///
+    /// Refuses when there is no key: an unsigned message leaves DMARC resting
+    /// on SPF alone, and the sender would only learn that from the spam folder.
+    pub fn originate(
+        &self,
+        submitted: &[u8],
+        received_header: &str,
+        signing: &[SigningKey],
+    ) -> Result<Relayable, PipelineError> {
+        let mut payload = Received::new(submitted).normalise();
+        payload.prepend_headers(&[received_header.to_string()]);
+        sign(&mut payload, signing)?;
+        Ok(payload)
+    }
+
     /// Run the whole pipeline over one received payload.
     ///
     /// `received` is borrowed for the duration and outlives every `mail-auth`
@@ -451,34 +475,9 @@ impl Pipeline {
             );
             let _ = replaced;
 
-            // R-8: a rewritten From: is never forwarded unsigned.
-            if signing.is_empty() {
-                return Err(PipelineError::UnsignedRewrite("no signing key".into()));
-            }
-
-            // One signature per key. Several `DKIM-Signature` headers is the
-            // normal way to publish two algorithms, and a receiver verifies
-            // whichever it understands — which is the whole reason Ed25519 is
-            // an additional selector rather than a replacement.
-            for key in signing {
-                let header = match &key.key {
-                    Material::Rsa(k) => DkimSigner::from_key(k.clone())
-                        .domain(&key.domain)
-                        .selector(&key.selector)
-                        .headers(SIGNED_HEADERS)
-                        .sign(payload.as_bytes())
-                        .map(|s| s.to_header())
-                        .map_err(|e| PipelineError::UnsignedRewrite(e.to_string()))?,
-                    Material::Ed25519(k) => DkimSigner::from_key(k.clone())
-                        .domain(&key.domain)
-                        .selector(&key.selector)
-                        .headers(SIGNED_HEADERS)
-                        .sign(payload.as_bytes())
-                        .map(|s| s.to_header())
-                        .map_err(|e| PipelineError::UnsignedRewrite(e.to_string()))?,
-                };
-                payload.prepend_headers(&[header.trim_end().to_string()]);
-            }
+            // R-8: a rewritten From: is never forwarded unsigned, which is why
+            // `sign` refuses rather than returning the message as it was.
+            sign(&mut payload, signing)?;
             signed = true;
         }
 
@@ -495,6 +494,36 @@ impl Pipeline {
             signed,
         })
     }
+}
+
+/// Sign the payload as it stands with every key given.
+///
+/// One signature per key. Several `DKIM-Signature` headers is the normal way to
+/// publish two algorithms, and a receiver verifies whichever it understands,
+/// which is why Ed25519 is an additional selector rather than a replacement.
+fn sign(payload: &mut Relayable, signing: &[SigningKey]) -> Result<(), PipelineError> {
+    if signing.is_empty() {
+        return Err(PipelineError::Unsigned("no signing key".into()));
+    }
+    for key in signing {
+        let header = match &key.key {
+            Material::Rsa(k) => DkimSigner::from_key(k.clone())
+                .domain(&key.domain)
+                .selector(&key.selector)
+                .headers(SIGNED_HEADERS)
+                .sign(payload.as_bytes())
+                .map(|s| s.to_header()),
+            Material::Ed25519(k) => DkimSigner::from_key(k.clone())
+                .domain(&key.domain)
+                .selector(&key.selector)
+                .headers(SIGNED_HEADERS)
+                .sign(payload.as_bytes())
+                .map(|s| s.to_header()),
+        }
+        .map_err(|e| PipelineError::Unsigned(e.to_string()))?;
+        payload.prepend_headers(&[header.trim_end().to_string()]);
+    }
+    Ok(())
 }
 
 /// Add an ARC set, or say why not.
@@ -899,7 +928,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, PipelineError::UnsignedRewrite(_)), "{err:?}");
+        assert!(matches!(err, PipelineError::Unsigned(_)), "{err:?}");
     }
 
     #[tokio::test]

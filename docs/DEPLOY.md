@@ -1,211 +1,142 @@
 # Deploying Pigeon
 
-From nothing to mail arriving, in the order that works. Roughly twenty minutes,
-most of it waiting for DNS.
+The [README](../README.md#install) takes a new server to forwarding mail. This page covers the rest: certificates, alerts, sending, relays, Docker, and what usually goes wrong.
+
+Commands run as the `pigeon` user, for example `sudo -u pigeon pigeon health`. They read `/etc/pigeon/pigeon.toml` unless `--config` or `PIGEON_CONFIG` names another file.
+
+Restart the daemon after changing `pigeon.toml`. Changes made with the `pigeon` command need no restart.
 
 ---
 
 ## Before you start
 
-You need:
-
-- A host with a **static address** and **port 25 reachable in both directions**.
-  Most residential connections and several cloud providers block outbound 25;
-  check before anything else, because everything downstream assumes it. If it is
-  blocked, you need a [smarthost](#sending-through-a-smarthost).
-- **Reverse DNS** for that address, pointing at the name this host will call
-  itself. Set it with whoever gave you the address; you cannot set it yourself.
-- **Control of the DNS** for the domains you want to forward.
-- A **mailbox somewhere else** to forward to. Pigeon does not hold mail.
-
----
-
-## 1. Install
+Check that outbound port 25 works, from the server:
 
 ```bash
-cargo build --release --locked
-sudo install -m0755 target/release/pigeond /usr/local/bin/
-sudo install -m0755 target/release/pigeon  /usr/local/bin/
-
-sudo useradd --system --home /var/lib/pigeon --create-home pigeon
-sudo install -d -m0700 -o pigeon -g pigeon /var/lib/pigeon/keys
-sudo install -d -m0700 -o pigeon -g pigeon /var/lib/pigeon/secrets
-sudo install -d -m0700 -o pigeon -g pigeon /var/lib/pigeon/spool
-sudo install -d -m0755 /etc/pigeon
+nc -vz gmail-smtp-in.l.google.com 25
 ```
 
-Or use the container: `docker build -f packaging/Dockerfile -t pigeon .`
+Forwarding needs it. A [relay](#sending-through-a-relay) carries the mail your own applications submit; forwarded mail always goes straight to the destination's mail server.
 
-## 2. Configure
+Set reverse DNS with whoever gave you the address. It has to be the name in `hostname`, and that name has to resolve to the address. `pigeon domain check` reports a mismatch. Behind NAT, list the public address in `self_addresses`.
 
-`/etc/pigeon/pigeon.toml`:
+## Certificates
+
+Pigeon does not obtain certificates. With certbot:
+
+```bash
+sudo apt-get install -y certbot
+sudo install -m0755 packaging/certbot-deploy-hook /etc/letsencrypt/renewal-hooks/deploy/pigeon
+sudo certbot certonly --standalone -d mx.example.com
+sudo RENEWED_LINEAGE=/etc/letsencrypt/live/mx.example.com /etc/letsencrypt/renewal-hooks/deploy/pigeon
+```
+
+The hook copies the certificate and key to `/var/lib/pigeon/tls`. certbot's own copy of the key is readable by root alone, and Pigeon does not run as root. The last line runs the hook by hand for the first certificate; certbot runs it after each renewal.
+
+Uncomment `tls_certificate` and `tls_private_key` in `pigeon.toml` and restart:
+
+```bash
+sudo systemctl restart pigeond
+```
+
+The daemon reads renewed files by itself within 15 minutes, for both ports. With alerts configured, it emails you once a day from two weeks before expiry.
+
+## Alerts
 
 ```toml
-# The name this host calls itself. It goes in every Received: header and every
-# EHLO, and its forward and reverse DNS must agree with your address.
-hostname = "mx.example.com"
-
-# Only consulted if the process starts as root. Under the packaged systemd unit
-# it never does.
-user = "pigeon"
-
-database = "/var/lib/pigeon/pigeon.db"
-spool    = "/var/lib/pigeon/spool"
-keys     = "/var/lib/pigeon/keys"
-secrets  = "/var/lib/pigeon/secrets"
-srs_secret_file = "/var/lib/pigeon/srs.key"
-
-[smtp.inbound]
-listen = "0.0.0.0:25"
-# Opportunistic: senders that can encrypt will, senders that cannot still get
-# through. Omit both and STARTTLS is not offered at all.
-tls_certificate = "/etc/letsencrypt/live/mx.example.com/fullchain.pem"
-tls_private_key = "/etc/letsencrypt/live/mx.example.com/privkey.pem"
-
 [alerts]
 enabled  = true
-# Must NOT be on a domain this host carries: an alert about a broken domain
-# cannot be sent from the domain it is reporting on.
 identity = "pigeon@some-other-domain.example"
 to       = "you@your-mailbox.example"
 ```
 
-Generate the SRS secret, which signs return paths:
+The identity must not be on a domain this server carries: an alert about a broken domain cannot be sent from that domain. Add this server to the identity's SPF record, restart the daemon, and test it:
 
 ```bash
-sudo -u pigeon sh -c 'head -c32 /dev/urandom | base64 > /var/lib/pigeon/srs.key'
-sudo chmod 0600 /var/lib/pigeon/srs.key
-```
-
-Startup validates all of this and refuses to run if a directory is too
-permissive or a file is missing. That is deliberate: running half-configured is
-worse than not running.
-
-## 3. Add a domain
-
-```bash
-export PIGEON_CONFIG=/etc/pigeon/pigeon.toml
-sudo -u pigeon pigeon domain add example.com --to you@your-mailbox.example
-```
-
-This generates a DKIM key and prints the record to publish. Then publish, at
-your DNS provider:
-
-```text
-example.com.                 IN MX   10 mx.example.com.
-example.com.                 IN TXT  "v=spf1 mx ~all"
-pigeon._domainkey.example.com. IN TXT "v=DKIM1; k=rsa; p=…"   # as printed
-_dmarc.example.com.          IN TXT  "v=DMARC1; p=none; rua=mailto:you@…"
-```
-
-Start with `p=none` on DMARC. Move to `quarantine` or `reject` once you have
-seen reports and know your mail passes.
-
-## 4. Check before starting
-
-```bash
-sudo -u pigeon pigeon domain check example.com
-```
-
-Everything it complains about, it also tells you how to fix. Wait for
-propagation and run it again; a `FATAL` here means mail will not arrive.
-
-## 5. Start
-
-```bash
-sudo install -m0644 packaging/pigeond.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now pigeond
-sudo -u pigeon pigeon health
 sudo -u pigeon pigeon alerts test
 ```
 
-Run `alerts test` now rather than later: the channel that reports failures can
-fail silently, and its silence looks exactly like health.
+## Sending from your own applications
 
-## 6. Send yourself a message
-
-From an external account, to `anything@example.com`. Then:
-
-```bash
-sudo -u pigeon pigeon queue list          # should be empty: it went straight out
-journalctl -u pigeond -n 50               # "accepted" and "forwarded"
-```
-
-Check the received headers at the far end. `dkim=pass` and an ARC set that
-validates are what you are looking for.
-
-One message to one mailbox is a smoke test, not a result. Before treating a
-deployment as validated, run [ACCEPTANCE.md](ACCEPTANCE.md): several providers,
-placement recorded as the mailbox actually showed it, and a real SRS bounce.
-
----
-
-## Sending through a smarthost
-
-If outbound port 25 is blocked, or your address has no sending reputation:
-
-```bash
-sudo -u pigeon sh -c 'printf %s "the-password" > /var/lib/pigeon/secrets/upstream.pw'
-sudo chmod 0600 /var/lib/pigeon/secrets/upstream.pw
-
-sudo -u pigeon pigeon relay add upstream smtp.provider.example \
-    --username you@example.com --secret upstream.pw
-sudo -u pigeon pigeon domain relay example.com upstream
-```
-
-`--secret` is the *name* of a file in the secrets directory. Credentials are
-sent only over TLS: a smarthost that offers no STARTTLS is one Pigeon defers to
-rather than logging in to.
-
-## Accepting mail from your own applications
-
-Submission on 587, for a phone or a script that needs to *send*:
+Submission needs a certificate:
 
 ```toml
 [smtp.submission]
 listen = "0.0.0.0:587"
-tls_certificate = "/etc/letsencrypt/live/mx.example.com/fullchain.pem"
-tls_private_key = "/etc/letsencrypt/live/mx.example.com/privkey.pem"
+tls_certificate = "/var/lib/pigeon/tls/fullchain.pem"
+tls_private_key = "/var/lib/pigeon/tls/privkey.pem"
 ```
 
 ```bash
+sudo systemctl restart pigeond
+sudo -u pigeon pigeon domain outbound example.com on
 sudo -u pigeon pigeon auth add phone
 sudo -u pigeon pigeon auth allow phone you@example.com
 ```
 
-The password is printed once. A credential can send nothing until an address is
-allowed.
+The password is printed once. A credential can send nothing until an address is allowed and the domain has sending turned on. [OUTBOUND.md](OUTBOUND.md) has the rules in full.
 
-## Certificates
+## Sending through a relay
 
-Pigeon does not obtain them — use `certbot`, `lego`, or whatever already renews
-certificates on the host. It reloads the file when it changes, so a renewal
-needs no restart, and it alerts two weeks before expiry.
+For your applications' mail, when the server's address has no reputation or a provider requires it. Put the password in a file in the secrets directory:
 
-Issuance stays outside on purpose: it needs an HTTP-01 responder on port 80 or a
-DNS-01 credential with write access to your zone, and a mail server holding
-either would be holding the keys to its own DNS to save one cron entry.
+```bash
+sudo -u pigeon sh -c 'umask 077; cat > /var/lib/pigeon/secrets/upstream.pw'
+```
+
+Paste the password, press Enter, then Ctrl-D. Then name the relay and point a domain at it:
+
+```bash
+sudo -u pigeon pigeon relay add upstream smtp.provider.example --username you@example.com --secret upstream.pw
+sudo -u pigeon pigeon domain relay example.com upstream
+```
+
+`--secret` is the name of the file, not a path and not the password.
+
+Pigeon logs in only over TLS, and only to a server whose certificate is valid for the name you gave. Otherwise the message waits in the queue with the reason.
+
+Add the relay to the domain's SPF record. Reports about failed deliveries do not go through it.
+
+## Docker
+
+```bash
+docker build -f packaging/Dockerfile -t pigeon .
+sudo install -d -m0755 /etc/pigeon
+sudo install -m0644 packaging/pigeon.toml /etc/pigeon/pigeon.toml
+```
+
+Set `hostname` in `/etc/pigeon/pigeon.toml`, then:
+
+```bash
+docker volume create pigeon
+docker run --rm -v pigeon:/var/lib/pigeon -v /etc/pigeon:/etc/pigeon:ro --entrypoint pigeon pigeon srs init
+docker run -d --name pigeon --restart unless-stopped -p 25:25 -p 587:587 -v pigeon:/var/lib/pigeon -v /etc/pigeon:/etc/pigeon:ro pigeon
+docker exec pigeon pigeon health
+```
+
+Every `pigeon` command in these documents runs as `docker exec pigeon pigeon ...`.
+
+SPF, blocklists and the per-address limit depend on the address each connection came from. Check in `docker logs pigeon` that it is the sender's and not Docker's own; IPv6 needs IPv6 turned on for the Docker network.
 
 ---
 
 ## Common first problems
 
-**Nothing arrives, `domain check` is clean.** Check that port 25 is reachable
-*inbound*: `nc -zv mx.example.com 25` from elsewhere. Cloud firewalls block it
-by default more often than not.
+**Nothing arrives, and `domain check` is clean.** Check that port 25 is reachable from outside: `nc -vz mx.example.com 25` from another network. Cloud firewalls often block it by default.
 
-**Mail arrives but lands in spam.** Check reverse DNS
-(`pigeon domain check` reports it), and that SPF names this host. Give DMARC
-reports a week before changing anything else.
+**`450` for a new domain.** It accepts no mail until its MX record points here, and tells senders to try again. `pigeon domain show` gives its status, and `pigeon domain check` what is missing.
 
-**`domain check` says the DKIM record does not match.** The record is compared on
-its `p=` tag, so this is a real difference rather than formatting. The usual
-cause is a provider that split the record and dropped a character; re-paste it.
+**Mail arrives but lands in spam.** Check reverse DNS and SPF, both of which `pigeon domain check` reports. Give DMARC reports a week before changing anything else.
 
-**Everything is refused with 452.** The spool filesystem is below the disk floor.
-`pigeon health` shows the free space.
+**`domain check` says the DKIM record does not match.** The record is compared on its `p=` tag, so the difference is real and not formatting. The usual cause is a provider that split the record and dropped a character. Paste it again.
 
-**The daemon will not start.** It says why on stderr and exits non-zero. Every
-startup failure is local and unambiguous by design: a permission, a missing
-file, a listener that will not bind.
+**Everything is refused with 452.** The spool filesystem is below the disk floor. `pigeon health` shows the free space.
+
+**A sender gets `550 5.7.1 Rejected by the DMARC policy`.** Their domain publishes `p=reject`, and neither its SPF record nor a DKIM signature vouches for the message. The fix is in their DNS. Two cases are not the sender's fault: a mailing list that changes messages and keeps the author's address, which cannot be excused one list at a time, and a backup MX of yours, whose address goes under `trusted` in `[abuse]`.
+
+**The daemon does not start.** `journalctl -u pigeond -n 20` has the reason: a permission, a missing file, or a port that is taken. After five attempts in a minute systemd stops trying. Once it is fixed:
+
+```bash
+sudo systemctl reset-failed pigeond
+sudo systemctl start pigeond
+```

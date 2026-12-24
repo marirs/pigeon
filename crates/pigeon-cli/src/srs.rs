@@ -1,4 +1,4 @@
-//! `pigeon srs keys` and `pigeon srs rotate`.
+//! `pigeon srs init`, `pigeon srs keys` and `pigeon srs rotate`.
 //!
 //! The ring signs the return paths that let bounces find their way back, and it
 //! is the one piece of state whose loss is invisible until somebody's mail
@@ -13,6 +13,44 @@ use pigeon_auth::srs::{Day, KeyRing, MAX_KEYS, RETIREMENT_DAYS, Srs};
 use serde_json::json;
 
 use crate::json;
+
+const RING_HEADER: &str =
+    "# id  created              stopped_signing_at   secret (base64, 32 bytes)\n";
+
+/// The line for a key that signs from now on.
+fn signing_key_line(id: u32) -> anyhow::Result<String> {
+    Ok(format!(
+        "{id}  {}  -                    {}\n",
+        rfc3339_utc(),
+        generate_secret()?
+    ))
+}
+
+/// Write the first ring, with one key.
+///
+/// Refuses when a file is there already. Replacing a ring makes every return
+/// path signed with it unreadable, and the bounces to them are lost.
+pub fn init(path: &Path, as_json: bool) -> anyhow::Result<u8> {
+    if path.exists() {
+        anyhow::bail!(
+            "{} already exists\n\n  \
+             Nothing was changed. `pigeon srs keys` shows what it holds, and\n  \
+             `pigeon srs rotate` adds a new signing key.",
+            path.display()
+        );
+    }
+    replace_durably(path, &format!("{RING_HEADER}{}", signing_key_line(1)?))?;
+    // Read back the way the daemon reads it, so that "created" means usable.
+    KeyRing::load(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+
+    if as_json {
+        json::ok(json!({ "path": path.display().to_string(), "signing_key_id": 1 }));
+    } else {
+        println!("Created {} with one signing key.", path.display());
+        println!("  Back it up: without it, bounces for mail already sent cannot return.");
+    }
+    Ok(crate::exit::OK)
+}
 
 /// Read the ring and report it.
 pub fn keys(path: &Path, as_json: bool) -> anyhow::Result<u8> {
@@ -102,15 +140,10 @@ pub fn rotate(path: &Path, as_json: bool) -> anyhow::Result<u8> {
     let today = Day::now();
     let now = rfc3339_utc();
     let next_id = ring.keys().iter().map(|k| k.id).max().unwrap_or(0) + 1;
-    let secret = generate_secret()?;
 
     // The new key first, so it signs; every existing key is kept, with the one
     // that was signing marked as having stopped now.
-    let mut out = String::new();
-    out.push_str("# id  created              stopped_signing_at   secret (base64, 32 bytes)\n");
-    out.push_str(&format!(
-        "{next_id}  {now}  -                    {secret}\n"
-    ));
+    let mut out = format!("{RING_HEADER}{}", signing_key_line(next_id)?);
     for (i, key) in ring.keys().iter().enumerate() {
         let stopped = match (i, &key.stopped_signing_at) {
             (0, None) => now.clone(),

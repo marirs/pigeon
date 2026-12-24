@@ -472,8 +472,9 @@ len(origdomain) + len(origlocal escaped) <= 45
 
 That is a real constraint, not a corner: `firstname.lastname@a-department.example.edu`
 is 43 and fits with two octets to spare; one escaped character pushes it over.
-R-4 settles what happens then, and §7 makes it a refusal *before* acceptance
-rather than a problem discovered after Pigeon has already said `250`.
+R-4 settled that as a refusal before acceptance. **Superseded:** such a sender is
+stored, and the return path carries a random token for it
+(`pigeon-spool/src/return_path.rs`).
 
 ---
 
@@ -727,14 +728,15 @@ return path it was accepted with; retries never recompute it. §5.5, §5.6.
 **R-4 — refuse before acceptance; no Pigeon-generated DSN in M2.** An SRS
 address that would exceed 64 octets is detected at `RCPT TO`, where the
 forwarding domain is known, and refused permanently. The upstream MTA owns the
-DSN. Opaque tokens are M3 work, with the queue that makes bounce generation
-safe. §5.7, §7.
+DSN. §5.7, §7. **Superseded** by stored return paths, which need the queue's
+database.
 
 **R-5 — record DMARC, do not enforce. Approved**, and
 `Authentication-Results` becomes **unconditional whenever authentication was
 evaluated** rather than optional: local disposition may differ from published
 policy (RFC 7489 §6.7), and a recipient accepting mail despite `p=reject` needs
-the recorded verdict. §7.
+the recorded verdict. §7. **Superseded** for `p=reject`, which is refused with a
+550. Recording is unchanged.
 
 **R-6 — `mail-auth` 0.12.1, one hickory at 0.26.1.** Not a downgrade to 0.25:
 that would import RUSTSEC-2026-0119 and RUSTSEC-2026-0118, the second of which

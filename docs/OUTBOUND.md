@@ -1,267 +1,76 @@
-# Outbound Sending
+# Sending mail
 
-## Goal
+Applications send through Pigeon on port 587: a mail client, a phone, a backup script. Turning the listener on is in [DEPLOY.md](DEPLOY.md#sending-from-your-own-applications).
 
-Allow authenticated users and applications to send mail as explicitly authorized identities on verified Pigeon domains.
+Sending is separate from forwarding. An alias for `billing@example.com` lets nobody write as `billing@example.com`.
 
-Outbound sending is a first-class Pigeon capability, but it is deliberately separate from alias forwarding.
+## Who may send what
 
-## Submission
+Three things have to agree before a message is accepted:
 
-Pigeon exposes authenticated message submission on TCP/587.
-
-Recommended baseline:
-
-```text
-Port:       587
-Encryption: STARTTLS required
-Auth:       required
-```
-
-Unauthenticated submission must not relay internet mail.
-
-## Client flow
-
-```text
-Mail.app / Thunderbird / application
-            │
-            │ SMTP AUTH + STARTTLS
-            ▼
-          Pigeon
-            │
-            ├── authenticate credential
-            ├── authorize sender
-            ├── validate domain ACTIVE
-            ├── validate envelope
-            ├── validate From policy
-            ├── spool
-            └── queue
-                    │
-                    ├── direct
-                    │     ↓
-                    │ recipient MX:25
-                    │
-                    └── relay
-                          ↓
-                      smarthost
-```
-
-## Identity model
-
-There are three separate concepts:
-
-1. inbound alias
-2. outbound sender identity
-3. authenticated principal
-
-Example:
-
-```text
-alias:
-  billing@example.com → founder@example.net
-
-sender identity:
-  hello@example.com
-
-principal:
-  macbook-mail
-```
-
-`macbook-mail` may be granted:
-
-```text
-hello@example.com
-founder@example.com
-```
-
-It cannot send as `billing@example.com` unless separately authorized.
-
-This prevents inbound routing configuration from accidentally expanding outbound authority.
-
-## SMTP envelope policy
-
-For every submission Pigeon validates:
-
-- authenticated principal exists and is enabled
-- envelope sender domain is managed by Pigeon
-- domain is ACTIVE
-- outbound is enabled
-- sender identity is allowed
-- header `From:` satisfies configured policy
-- message is within size/rate limits
-
-A safe default is to require the visible From domain to be one of the authenticated principal's allowed domains.
-
-## DKIM signing
-
-Pigeon signs originated outbound mail using the active DKIM key for the From domain.
-
-Recommended behavior:
-
-- sign after all Pigeon-owned modifications
-- include stable, appropriate headers
-- do not expose private key material
-- support selector rotation
-- make signing failure fatal before external delivery
-
-## SPF
-
-SPF is determined by the IP/host that performs final SMTP delivery.
-
-### Direct mode
-
-The domain must authorize the Pigeon egress IP.
-
-### Relay mode
-
-The domain must authorize the upstream relay as required by its sending architecture.
-
-The CLI should print mode-specific DNS guidance.
-
-## DMARC alignment
-
-Pigeon should verify its intended outbound configuration is capable of producing DMARC-aligned mail.
-
-At least one aligned authentication mechanism should pass in normal operation, with DKIM being under Pigeon's direct control when Pigeon signs.
-
-## Delivery mode: direct
-
-```text
-Pigeon
-  ↓ MX lookup
-recipient MX
-```
-
-Requirements:
-
-- outbound TCP/25
-- stable public IP
-- PTR
-- hostname/A consistency
-- TLS
-- queue/retry
-- reputation management
-- bounce processing
-
-Direct mode is the pure self-hosted option.
-
-## Delivery mode: relay
-
-```text
-Pigeon
-  ↓ authenticated SMTP
-upstream relay
-  ↓
-recipient
-```
-
-Use cases:
-
-- cloud provider blocks TCP/25
-- operator prefers managed IP reputation
-- operator wants provider-specific deliverability infrastructure
-
-Relay configuration is named:
-
-```text
-relay: primary
-relay: backup
-```
-
-Domains can choose:
+1. The application has logged in, over TLS, with its own credential.
+2. It has been granted the address it writes as.
+3. The domain is active and has sending turned on.
 
 ```bash
-pigeon domain delivery example.com relay primary
+pigeon domain outbound example.com on
+pigeon auth add laptop
+pigeon auth allow laptop hello@example.com
+pigeon auth allow laptop '*@example.com'      # or any address on the domain
 ```
+
+The grant is checked against the envelope sender, the `From:` header and the `Sender:` header if there is one. A `From:` that is missing, repeated, or holds more than one address is refused. So is one written so that two mail readers could see different addresses.
+
+Recipients can be anywhere. One on a domain this server carries is routed by that domain's aliases.
+
+| Answer | Meaning |
+|---|---|
+| `535` | wrong username or password, or a disabled credential |
+| `550` | the address is not granted, sending is off for the domain, or the headers cannot be checked |
+| `451` | over the hourly limit, the domain's DNS has stopped passing, or it has no DKIM key |
+
+The daemon's log names the reason for each refusal.
 
 ## Credentials
 
-Submission credentials are application-style credentials, not mailbox passwords.
-
-Properties:
-
-- generated random username
-- high-entropy password/token
-- password stored as a slow password hash where interactive authentication semantics allow it
-- revoke
-- rotate
-- last-used timestamp
-- optional source IP restrictions later
-
-Secrets must never be printed again after creation.
-
-## Abuse prevention
-
-Even a private/self-hosted tool must assume credentials can leak.
-
-Controls:
-
-- per-principal rate limits
-- per-domain rate limits
-- connection limits
-- message size limits
-- maximum recipients/message
-- daily optional safety cap
-- anomaly logging
-- credential revoke
-- optional allowlisted source networks
-- no unauthenticated relay
-
-## Queue
-
-Outbound submissions are acknowledged after durable queueing, not after final recipient delivery.
-
-A successful submission means:
-
-> Pigeon accepted responsibility for delivery.
-
-Not:
-
-> the remote mailbox accepted the message.
-
-## Bounce processing
-
-Pigeon must correlate delivery failures with queued recipients.
-
-Permanent failures:
-
-```text
-5xx → BOUNCED
-```
-
-Transient failures:
-
-```text
-4xx / timeout / temporary DNS → DEFERRED
-```
-
-Retry schedule should be configurable within sensible bounds.
-
-## Diagnostic send
-
-A later CLI feature may support:
+A credential belongs to an application, not a person, so one can be stopped without touching the others:
 
 ```bash
-pigeon send test \
-  --from hello@example.com \
-  --to you@example.net
+pigeon auth list
+pigeon auth disable laptop     # keeps its grants
+pigeon auth enable laptop
+pigeon auth revoke laptop hello@example.com
+pigeon auth remove laptop --yes
 ```
 
-This is for configuration diagnostics, not intended to become a general campaign-send CLI.
+The password is random, printed once, and stored as an Argon2id hash. A lost password means a new credential. Disabling one also stops connections it already has open from sending.
 
-## Mail client compatibility
+## Limits
 
-The submission service should target standard SMTP clients such as:
+Each application may send to 500 recipients an hour, 50 of them at once:
 
-- Apple Mail
-- Thunderbird
-- Outlook
-- application SMTP libraries
+```toml
+[smtp.submission]
+messages_per_hour = 500
+burst = 50
+```
 
-No Pigeon-specific client protocol should be required.
+A message to ten people counts as ten. Zero turns the limit off. A message may have 100 recipients at most, and a connection gets three login attempts.
 
-## Optional future API
+## Signing
 
-An HTTP send API is explicitly not required for the initial headless architecture.
+Every message is signed with the DKIM key of the domain in its `From:` header, which is what DMARC compares. A domain without a key sends nothing: the message is answered with `451`.
 
-It can be considered later as an optional module without changing the core SMTP submission path.
+`pigeon domain check` reports whether the published key and SPF record match.
+
+## Delivery
+
+A `250` means Pigeon has stored the message and is responsible for it, not that the recipient has it.
+
+By default it goes straight to the recipient's mail server. A domain can use an upstream relay instead: see [DEPLOY.md](DEPLOY.md#sending-through-a-relay).
+
+A temporary failure is retried for five days, less often as time passes. A permanent one, or five days without success, sends a report to the address the message came from. `pigeon queue list` shows what is waiting and what the other server said.
+
+## Testing
+
+`pigeon send --from hello@example.com --to you@your-mailbox.example` sends one message straight from the command line, to show that mail can leave this server. It is not signed, not queued, and not checked against any grant. To test what an application's mail does, send from the application.

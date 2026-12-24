@@ -39,6 +39,7 @@ mod metrics;
 mod notify;
 mod privilege;
 mod reload;
+mod return_path;
 mod routing;
 mod scanner;
 mod startup;
@@ -135,8 +136,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(5 * 24 * 60 * 60);
 /// the process rather than being discovered one message at a time. A missing
 /// SRS ring means every forwarded message loses its return path; a `rewrite_from`
 /// domain with no usable key means every message for it would have to be
-/// refused at delivery, after acceptance — which is the outcome R-4 exists to
-/// avoid, arrived at from the other side.
+/// refused at delivery, after the sender was told it was accepted.
 fn build_auth(
     started: &startup::Started,
     snapshot: pigeon_route::Snapshot,
@@ -225,8 +225,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 ///
 /// Every failure is a *local* configuration question, so none of them is
 /// tolerated: a `rewrite_from` domain with no usable key would have to have
-/// every one of its messages refused after acceptance, which is the outcome
-/// R-4 exists to avoid reached from the other side.
+/// every one of its messages refused after acceptance.
 fn load_keys(
     snapshot: &pigeon_route::Snapshot,
     checked: &pigeon_config::Checked,
@@ -757,7 +756,10 @@ impl Abuse {
 struct Incoming<'a> {
     peer: std::net::IpAddr,
     helo: &'a str,
-    envelope: &'a Envelope,
+    /// The sender as the client gave it, before SRS. SPF and DMARC judge the
+    /// domain the peer claimed; the rewritten one is this host's own, which the
+    /// peer is never authorised for.
+    original_sender: &'a str,
     received: &'a str,
     body: &'a [u8],
 }
@@ -781,7 +783,7 @@ async fn authenticate(
     let Incoming {
         peer,
         helo,
-        envelope,
+        original_sender,
         received,
         body,
     } = message;
@@ -816,7 +818,7 @@ async fn authenticate(
     let envelope_view = pigeon_auth::verify::Envelope {
         client_ip: peer,
         helo,
-        mail_from: &envelope.sender,
+        mail_from: original_sender,
         host_domain: "",
     };
 
@@ -920,6 +922,10 @@ impl MessageSink for SpoolSink {
         address: &str,
         _accepted: &[String],
     ) -> Recipient {
+        if let Some(bounce) = returning_bounce(&transaction.runtime, address) {
+            return self.accepts_bounce(transaction, address, bounce).await;
+        }
+
         match transaction
             .plan
             .route(&transaction.runtime.snapshot, address)
@@ -954,14 +960,67 @@ impl MessageSink for SpoolSink {
 /// only inserts (R-2, `M3-DESIGN.md` §4).
 struct Prepared {
     id: String,
-    spool_id: pigeon_spool::SpoolId,
+    /// Keeps the sweep away from the file until the queue transaction ends.
+    pending: pigeon_spool::Pending,
     group: routing::Group,
     size: usize,
     /// What the pipeline reported, for the log.
     outcome: Option<pigeon_auth::pipeline::Outbound>,
 }
 
+/// The local part of a return path this host issued, if `address` is one.
+fn returning_bounce<'a>(runtime: &Runtime, address: &'a str) -> Option<&'a str> {
+    let (local, domain) = address.rsplit_once('@')?;
+    (domain.eq_ignore_ascii_case(runtime.srs.domain()) && return_path::is_rewritten(local))
+        .then_some(local)
+}
+
 impl SpoolSink {
+    /// Send a bounce on to whoever wrote the message it is about.
+    ///
+    /// Only from the null sender, which is what a bounce has. Anything else
+    /// would let the holder of one return path use this host to write to the
+    /// address behind it.
+    async fn accepts_bounce(
+        &self,
+        transaction: &mut Transaction,
+        address: &str,
+        local: &str,
+    ) -> Recipient {
+        if !transaction.sender.is_empty() {
+            return Recipient::Reject;
+        }
+
+        let runtime = Arc::clone(&transaction.runtime);
+        let reversed = {
+            let conn = self.queue.conn.lock().await;
+            let full = format!("{local}@{}", runtime.srs.domain());
+            return_path::reverse(&runtime.srs, &conn, &full, unix_now())
+        };
+        let original_sender = match reversed {
+            Ok(address) => address,
+            Err((pigeon_spool::dsn::ReversalFailure::Permanent, why)) => {
+                tracing::info!(%address, %why, "refusing a bounce to an invalid return path");
+                return Recipient::Reject;
+            }
+            Err((pigeon_spool::dsn::ReversalFailure::Local, why)) => {
+                tracing::error!(%address, %why, "cannot check a return path; deferring a bounce");
+                return Recipient::Defer;
+            }
+        };
+
+        match routing::onward(&runtime.snapshot, &original_sender) {
+            Ok(destinations) => {
+                transaction
+                    .plan
+                    .record(address, runtime.srs.domain(), destinations);
+                Recipient::Accept
+            }
+            Err(routing::Refusal::NoSuchUser) => Recipient::Reject,
+            Err(routing::Refusal::NotAccepting) => Recipient::Defer,
+        }
+    }
+
     async fn deliver_inner(
         &self,
         transaction: Transaction,
@@ -1007,18 +1066,19 @@ impl SpoolSink {
         // property of the sender rather than of the domain the mail was
         // accepted for.
         if !envelope.sender.is_empty() {
-            let (local, domain) = envelope
-                .sender
-                .rsplit_once('@')
-                .unwrap_or((envelope.sender.as_str(), ""));
-            match runtime.srs.forward(local, domain, pigeon_auth::Day::now()) {
+            match return_path::issue(&runtime.srs, &self.queue, &envelope.sender, unix_now()).await
+            {
                 Ok(rewritten) => envelope.sender = rewritten,
-                Err(e) => {
-                    // The over-long case was refused at RCPT, before acceptance
-                    // (R-4). Anything reaching here is a local fault, and the
-                    // message still forwards — with SPF failing at the receiver,
-                    // which is the pre-SRS status quo rather than lost mail.
+                Err(return_path::IssueError::Srs(e)) => {
+                    // A local fault, and the message still forwards, with SPF
+                    // failing at the receiver. That is worse delivery rather
+                    // than lost mail.
                     tracing::error!(%id, error = %e, "forwarding without an SRS return path");
+                }
+                Err(e) => {
+                    // Nothing is written yet, so the sender can retry.
+                    tracing::error!(%id, error = %e, "cannot issue a return path");
+                    return Err(DataError::Temporary);
                 }
             }
         }
@@ -1077,7 +1137,7 @@ impl SpoolSink {
                 Incoming {
                     peer,
                     helo: &helo,
-                    envelope: &envelope,
+                    original_sender: &original_sender,
                     received: &received,
                     body: &body,
                 },
@@ -1097,10 +1157,40 @@ impl SpoolSink {
                 }
             };
 
+            // A returning bounce is exempt. Its recipient is a return path this
+            // host issued, which already proves that it answers mail sent from
+            // here, and many servers send bounces unsigned from a domain with
+            // `p=reject`. A trusted peer is exempt because SPF describes the
+            // host before it: a backup MX fails it for everybody's mail.
+            let returning = group
+                .recipients
+                .iter()
+                .all(|address| returning_bounce(&runtime, address).is_some());
+            if !returning && !self.abuse.trusts(peer) {
+                use pigeon_auth::verify::DmarcAction;
+                let refusal = match processed.verdicts.dmarc_action() {
+                    DmarcAction::Accept => None,
+                    DmarcAction::Reject => Some(DataError::DmarcRejected),
+                    DmarcAction::Defer => Some(DataError::Temporary),
+                };
+                if let Some(refusal) = refusal {
+                    tracing::info!(
+                        %id,
+                        %peer,
+                        from_domain = %processed.verdicts.dmarc.domain,
+                        ?refusal,
+                        "not accepting a message that fails its sender's DMARC policy"
+                    );
+                    self.discard(&prepared).await;
+                    return Err(refusal);
+                }
+            }
+
             // One buffer: the pipeline's output already carries the trace
             // header, the authentication results and the ARC set.
             let payload = processed.payload.as_bytes().to_vec();
-            if let Err(e) = self.install(&spool_id, "", &payload).await {
+            let pending = self.spool.begin(&spool_id);
+            if let Err(e) = self.spool.install(&pending, &[&payload]).await {
                 // A 451 tells the sender to try again later. Answering 250 for
                 // a message that never reached disk would silently lose it,
                 // since the sender then considers it delivered.
@@ -1111,7 +1201,7 @@ impl SpoolSink {
 
             prepared.push(Prepared {
                 id: group_id,
-                spool_id,
+                pending,
                 size: payload.len(),
                 group,
                 outcome: Some(processed),
@@ -1179,6 +1269,10 @@ impl SpoolSink {
                     pigeon_auth::pipeline::SealSkipped::ChainAlreadyFailed => {
                         tracing::debug!(id = %group.id, "not extending a chain that arrived cv=fail");
                     }
+                    // A returned bounce belongs to this host's own name, which
+                    // has no signing key.
+                    pigeon_auth::pipeline::SealSkipped::NoKey
+                        if group.group.domain == runtime.srs.domain() => {}
                     other => {
                         tracing::error!(id = %group.id, reason = ?other, "forwarded without an ARC seal")
                     }
@@ -1235,7 +1329,7 @@ impl SpoolSink {
     /// uncertain commit, where rows may already point at these files.
     async fn discard(&self, prepared: &[Prepared]) {
         for group in prepared {
-            if let Err(e) = self.spool.remove(&group.spool_id).await {
+            if let Err(e) = self.spool.remove(group.pending.id()).await {
                 tracing::warn!(id = %group.id, error = %e, "could not remove an orphaned spool file");
             }
         }
@@ -1273,26 +1367,6 @@ impl SpoolSink {
         format!("{secs:010}-{boot:08x}-{n:06}", boot = self.boot)
     }
 
-    /// Put the message on disk so that a `250` can be promised.
-    ///
-    /// Writes, fsyncs, installs without clobbering, and fsyncs the directory.
-    /// The envelope is no longer written beside it: the sender and the
-    /// recipients live in `message`, `original_recipient` and `delivery` rows,
-    /// which is also what makes them queryable and retryable.
-    async fn install(
-        &self,
-        spool_id: &pigeon_spool::SpoolId,
-        received: &str,
-        body: &[u8],
-    ) -> io::Result<()> {
-        // Header then body, written in sequence rather than concatenated, so
-        // the message is not copied to prepend a few hundred bytes to it.
-        self.spool
-            .install(spool_id, &[received.as_bytes(), body])
-            .await
-            .map_err(io::Error::from)
-    }
-
     /// Queue what was just spooled, and decide what the sender is told.
     ///
     /// The acceptance boundary: `250` means these rows are committed, not that
@@ -1321,7 +1395,7 @@ impl SpoolSink {
         let acceptances: Vec<Acceptance> = prepared
             .iter()
             .map(|group| Acceptance {
-                spool_id: group.spool_id.clone(),
+                spool_id: group.pending.id().clone(),
                 return_path: envelope.sender.clone(),
                 original_sender: original_sender.to_string(),
                 size_bytes: group.size as i64,
@@ -1366,7 +1440,7 @@ impl SpoolSink {
 /// What an earlier run left behind.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SpoolSurvey {
-    /// Acknowledged messages that were never delivered.
+    /// Messages an earlier run accepted, still to be delivered or removed.
     messages: usize,
     /// Temporary files from a write that never completed.
     partials: usize,
@@ -1445,7 +1519,7 @@ async fn prepare_spool(dir: &Path) -> io::Result<()> {
     // will not start for a reason that no longer exists.
     spool.remove(&probe_id).await.map_err(io::Error::from)?;
     spool
-        .install(&probe_id, &[b"probe"])
+        .install(&spool.begin(&probe_id), &[b"probe"])
         .await
         .map_err(io::Error::from)?;
     spool.remove(&probe_id).await.map_err(io::Error::from)?;
@@ -1500,6 +1574,21 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> io::Result<()> {
+    // The only argument there is. Everything else comes from the file.
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--version" | "-V") => {
+            println!("pigeond {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some(other) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown argument {other:?}. Configuration comes from PIGEON_CONFIG."),
+            ));
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1521,7 +1610,7 @@ async fn run() -> io::Result<()> {
                 io::ErrorKind::InvalidInput,
                 "PIGEON_CONFIG is unset. pigeond needs a configuration file: it holds the \n\
                  database that carries the routing table, the spool directory and the SRS \n\
-                 key ring. See docs/CONFIG.md.",
+                 key ring. See docs/DEPLOY.md.",
             )
         })?;
 
@@ -1643,18 +1732,15 @@ async fn run() -> io::Result<()> {
         budget: TOTAL_FORWARD_BUDGET,
     };
 
-    // Anything already in the spool was accepted by a previous run and never
-    // delivered. Nothing rescans it yet, so the least Pigeon can do is refuse
-    // to let it pass unnoticed — an operator who is never told has no way to
-    // discover it except by looking.
+    // Mail an earlier run accepted and did not deliver. The queue holds its rows
+    // and the workers carry on with it; this only says that it is there.
     match survey_spool(&sink_dir).await {
         Ok(s) => {
             if s.messages > 0 {
-                tracing::warn!(
-                    stranded = s.messages,
+                tracing::info!(
+                    messages = s.messages,
                     path = %sink_dir.display(),
-                    "spool is not empty: these messages were acknowledged but never delivered, \
-                     and nothing will retry them. Inspect and resend or remove them."
+                    "messages from an earlier run are in the spool; delivery continues"
                 );
             }
             if s.partials > 0 {
@@ -1685,31 +1771,6 @@ async fn run() -> io::Result<()> {
     // Cloned before the sink takes ownership: the reload worker publishes into
     // the same state the sink reads from, which is the point.
     let auth_runtime = Arc::clone(&auth.runtime);
-
-    // R-4: a sender whose rewritten return path would not fit in a 64-octet
-    // local part cannot be forwarded, and the last moment at which refusing is
-    // still the *upstream* MTA's problem is `RCPT`. After `250` there is a
-    // message that can neither be forwarded nor bounced, and generating a DSN
-    // for it would be Pigeon owning a failure it could have declined.
-    let return_path = {
-        // The published runtime rather than a captured ring: a rotation must
-        // change what this refuses as well as what the pipeline signs, and both
-        // read the same state.
-        let runtime = Arc::clone(&auth.runtime);
-        Some(Arc::new(move |sender: &str| {
-            let srs = Arc::clone(&runtime.pin().srs);
-            let (local, domain) = sender.rsplit_once('@').unwrap_or((sender, ""));
-            match srs.forward(local, domain, pigeon_auth::Day::now()) {
-                Err(pigeon_auth::SrsError::TooLong { octets }) => Err(octets),
-                // Every other failure is about this host — no signing key, a
-                // ring that stopped signing — and is not the sender's fault.
-                // Refusing their mail for it would be blaming them for a local
-                // fault.
-                _ => Ok(()),
-            }
-        })
-            as Arc<pigeon_smtp::server::SharedReturnPathCheck>)
-    };
 
     // A claim must outlast the delivery it covers, or a row is reclaimed
     // underneath a live attempt and the remote's real answer is discarded as
@@ -1765,6 +1826,9 @@ async fn run() -> io::Result<()> {
 
     let sink = SpoolSink {
         queue: queue.clone(),
+        // The register of installs in progress lives in this value. Every user
+        // of the directory holds a clone of it, or the sweep cannot see what
+        // the others are writing.
         spool: pigeon_spool::Spool::new(sink_dir.clone()),
         auth: auth.clone(),
         counter: Arc::new(AtomicU64::new(0)),
@@ -1773,13 +1837,26 @@ async fn run() -> io::Result<()> {
         disk: Arc::new(Disk::new(sink_dir.clone(), DISK_FLOOR)),
     };
 
+    let shared_spool = sink.spool.clone();
+
+    // One pool for both ports: the memory it protects is the host's.
+    let body_memory = pigeon_smtp::BodyMemory::default();
     let config = ServerConfig {
         hostname,
         // Cloned: the health worker holds the same handle so a renewed
         // certificate reaches the listener without a restart.
         tls: tls.clone(),
-        return_path,
+        body_memory: body_memory.clone(),
         ..Default::default()
+    };
+
+    // Bound here and served further down: after the drop, port 587 would be out
+    // of reach.
+    let submission_listener = match started.config.config().smtp.submission.listen {
+        Some(addr) => Some(TcpListener::bind(addr).await.map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot bind {addr} for submission: {e}"))
+        })?),
+        None => None,
     };
 
     // Both listeners are bound; nothing after this needs privilege. Dropping
@@ -1789,13 +1866,26 @@ async fn run() -> io::Result<()> {
     privilege::drop_privilege(started.config.config().user.as_deref())
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
 
+    // What the health worker reloads: the same handles the listeners serve from.
+    let inbound = &started.config.config().smtp.inbound;
+    let mut certificates: Vec<health::Certificate> = Vec::new();
+    if let (Some(certificate), Some(private_key), Some(serving)) =
+        (&inbound.tls_certificate, &inbound.tls_private_key, &tls)
+    {
+        certificates.push(health::Certificate {
+            certificate: certificate.clone(),
+            private_key: private_key.clone(),
+            serving: serving.clone(),
+        });
+    }
+
     // The submission listener, when one is configured. Its own listener and
     // its own sink: the two ports ask opposite questions — the MX asks whether
     // it carries the recipient, submission asks whether the principal may use
     // the sender — and one sink answering both would be one place to get the
     // difference wrong.
-    let submission = match started.config.config().smtp.submission.listen {
-        Some(addr) => {
+    let submission = match submission_listener {
+        Some(listener) => {
             let s = &started.config.config().smtp.submission;
             let (Some(cert), Some(key)) = (&s.tls_certificate, &s.tls_private_key) else {
                 // Validation refuses this, so reaching it means the check was
@@ -1807,32 +1897,38 @@ async fn run() -> io::Result<()> {
                 ));
             };
 
-            let tls = pigeon_smtp::tls::load(cert, key)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
-            let listener = TcpListener::bind(addr).await.map_err(|e| {
-                io::Error::new(e.kind(), format!("cannot bind {addr} for submission: {e}"))
-            })?;
+            let serving = pigeon_smtp::tls::Serving::new(
+                pigeon_smtp::tls::load(cert, key)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+            );
+            certificates.push(health::Certificate {
+                certificate: cert.clone(),
+                private_key: key.clone(),
+                serving: serving.clone(),
+            });
 
             let sink = submission::SubmissionSink {
-                spool: pigeon_spool::Spool::new(sink_dir.clone()),
+                spool: shared_spool.clone(),
                 queue: queue.clone(),
                 auth: auth.clone(),
                 counter: Arc::new(AtomicU64::new(0)),
                 boot: std::process::id(),
                 limits: Arc::new(submission::Limits::new(s.messages_per_hour, s.burst)),
+                disk: Arc::clone(&sink.disk),
+                password_checks: Arc::new(Semaphore::new(submission::MAX_PASSWORD_CHECKS)),
             };
 
             let config = ServerConfig {
                 hostname: hostname_for_worker.clone(),
-                tls: Some(pigeon_smtp::tls::Serving::new(tls)),
+                tls: Some(serving),
                 // The flag that separates a submission service from an open
                 // relay: no transaction may begin without authentication.
                 require_auth: true,
+                body_memory,
                 ..Default::default()
             };
 
-            tracing::info!(%addr, "submission listening");
+            tracing::info!(addr = %listener.local_addr()?, "submission listening");
             Some(tokio::spawn(async move {
                 let _ = pigeon_smtp::serve(listener, config, sink).await;
             }))
@@ -1847,9 +1943,7 @@ async fn run() -> io::Result<()> {
     tracing::info!(%worker, concurrency = MAX_CONCURRENT_DELIVERIES, "delivery worker starting");
     let stop_delivery = delivery::Deliverer::start(delivery::DeliveryConfig {
         queue: queue.clone(),
-        // The ring as published, so a rotation reaches the notifier the same
-        // way it reaches signing.
-        srs: Arc::clone(&auth.runtime.pin().srs),
+        runtime: Arc::clone(&auth.runtime),
         hostname: hostname_for_worker.clone(),
         spool: sink.spool.clone(),
         forwarding: forwarding.clone(),
@@ -1931,18 +2025,7 @@ async fn run() -> io::Result<()> {
             breaker_threshold: alerts.breaker_threshold,
         },
         alerts: alert_delivery,
-        certificate: match (
-            &started.config.config().smtp.inbound.tls_certificate,
-            &started.config.config().smtp.inbound.tls_private_key,
-            &tls,
-        ) {
-            (Some(certificate), Some(private_key), Some(serving)) => Some(health::Certificate {
-                certificate: certificate.clone(),
-                private_key: private_key.clone(),
-                serving: serving.clone(),
-            }),
-            _ => None,
-        },
+        certificates,
     });
 
     // Supervised from here rather than left to a dropped handle. A panicking
@@ -2086,10 +2169,10 @@ mod tests {
     /// A dependency for this would be three lines of `Cargo.toml` and a new
     /// entry in the reviewed dependency set, for something the standard
     /// library already does.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let unique = format!(
                 "pigeond-test-{tag}-{}-{}",
@@ -2101,7 +2184,7 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -2201,11 +2284,11 @@ mod tests {
 
     /// Route one address the way `RCPT TO` does, and hand back the transaction.
     async fn transaction_for(sink: &SpoolSink, recipients: &[&str]) -> Transaction {
-        let mut txn = sink.begin(
-            "192.0.2.10:2525".parse().unwrap(),
-            "alice@remote.test",
-            None,
-        );
+        transaction_from(sink, "alice@remote.test", recipients).await
+    }
+
+    async fn transaction_from(sink: &SpoolSink, from: &str, recipients: &[&str]) -> Transaction {
+        let mut txn = sink.begin("192.0.2.10:2525".parse().unwrap(), from, None);
         for r in recipients {
             assert_eq!(
                 sink.accepts_recipient(&mut txn, r, &[]).await,
@@ -2222,7 +2305,7 @@ mod tests {
         from: &str,
         recipients: &[&str],
     ) -> Result<String, DataError> {
-        let txn = transaction_for(sink, recipients).await;
+        let txn = transaction_from(sink, from, recipients).await;
         sink.deliver_inner(
             txn,
             Message {
@@ -2237,6 +2320,492 @@ mod tests {
             },
         )
         .await
+    }
+
+    /// Acceptance and the orphan sweep run at once on a live host. A sweep
+    /// that reads its two sources in the wrong order, or cannot see an install
+    /// in progress, deletes mail the sender was just told `250` for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_sweep_never_takes_a_message_that_was_acknowledged() {
+        let tmp = TempDir::new("sweep-race");
+        let (sink, _db) = queued_sink_for(
+            tmp.path(),
+            vec![test_domain("example.com", "mailbox@provider.example")],
+        );
+
+        let (queue, spool) = (sink.queue.clone(), sink.spool.clone());
+        let sweeper = tokio::spawn(async move {
+            loop {
+                delivery::sweep_orphans(&queue, &spool).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Several senders at once, so commits land while a sweep is between
+        // its two reads.
+        let mut senders = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let sink = sink.clone();
+            senders.spawn(async move {
+                let mut acknowledged = Vec::new();
+                for _ in 0..25 {
+                    let id = accept_message(&sink, "alice@remote.test", &["a@example.com"]).await;
+                    acknowledged.push(id.expect("the message should be accepted"));
+                }
+                acknowledged
+            });
+        }
+        let acknowledged = senders.join_all().await.concat();
+        assert!(!sweeper.is_finished(), "the sweeper stopped early");
+        sweeper.abort();
+
+        let lost: Vec<_> = acknowledged
+            .iter()
+            .filter(|id| !tmp.path().join(format!("{id}-g0.eml")).exists())
+            .collect();
+        assert!(lost.is_empty(), "acknowledged mail was swept: {lost:?}");
+    }
+
+    #[tokio::test]
+    async fn spf_is_judged_on_the_sender_the_peer_gave() {
+        let tmp = TempDir::new("spf-sender");
+        let (sink, _db) = queued_sink_for(
+            tmp.path(),
+            vec![test_domain("example.com", "mailbox@provider.example")],
+        );
+        let id = accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("the message should be accepted");
+
+        let spooled = std::fs::read_to_string(tmp.path().join(format!("{id}-g0.eml"))).unwrap();
+        assert!(
+            spooled.contains("smtp.mailfrom=alice@remote.test"),
+            "SPF was evaluated for another address:\n{spooled}"
+        );
+    }
+
+    /// A sink whose verifier sees `remote.test` publish these records. Messages
+    /// from [`accept_message`] say `From: <sender@remote.test>` and arrive from
+    /// 192.0.2.10.
+    async fn sink_seeing(
+        dir: &Path,
+        records: &'static [(&'static str, pigeon_testkit::dns::TxtAnswer)],
+    ) -> (SpoolSink, PathBuf) {
+        let (mut sink, db) = queued_sink(dir);
+        sink.auth.pipeline = Arc::new(pigeon_auth::pipeline::Pipeline::new(
+            pigeon_testkit::dns::verifier_with_txt(records).await,
+            "pigeon.test",
+        ));
+        (sink, db)
+    }
+
+    fn accepted_messages(db: &Path) -> i64 {
+        pigeon_db::open(db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM message", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// `remote.test` with this DMARC policy, and SPF that does not name the peer.
+    macro_rules! forged_under {
+        ($policy:literal) => {
+            &[
+                (
+                    "_dmarc.remote.test",
+                    pigeon_testkit::dns::TxtAnswer::Text(concat!("v=DMARC1; p=", $policy)),
+                ),
+                (
+                    "remote.test",
+                    pigeon_testkit::dns::TxtAnswer::Text("v=spf1 -all"),
+                ),
+            ]
+        };
+    }
+
+    #[tokio::test]
+    async fn mail_that_fails_a_reject_policy_is_refused_and_not_kept() {
+        let tmp = TempDir::new("dmarc-reject");
+        let (sink, db) = sink_seeing(tmp.path(), forged_under!("reject")).await;
+
+        let refusal = accept_message(&sink, "alice@remote.test", &["a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::DmarcRejected));
+        assert_eq!(accepted_messages(&db), 0);
+        assert_eq!(survey_spool(tmp.path()).await.unwrap().messages, 0);
+    }
+
+    #[tokio::test]
+    async fn mail_that_fails_a_weaker_policy_is_forwarded_with_the_verdict() {
+        let tmp = TempDir::new("dmarc-quarantine");
+        let (sink, _db) = sink_seeing(tmp.path(), forged_under!("quarantine")).await;
+
+        let id = accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("only p=reject refuses");
+        let spooled = std::fs::read_to_string(tmp.path().join(format!("{id}-g0.eml"))).unwrap();
+        assert!(spooled.contains("policy.dmarc=quarantine"), "{spooled}");
+    }
+
+    #[tokio::test]
+    async fn mail_that_passes_a_reject_policy_is_accepted() {
+        use pigeon_testkit::dns::TxtAnswer;
+        let tmp = TempDir::new("dmarc-pass");
+        let (sink, _db) = sink_seeing(
+            tmp.path(),
+            &[
+                ("_dmarc.remote.test", TxtAnswer::Text("v=DMARC1; p=reject")),
+                ("remote.test", TxtAnswer::Text("v=spf1 ip4:192.0.2.10 -all")),
+            ],
+        )
+        .await;
+        accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("the sender's own server was refused");
+    }
+
+    #[tokio::test]
+    async fn a_dns_failure_under_a_reject_policy_asks_the_sender_to_retry() {
+        use pigeon_testkit::dns::TxtAnswer;
+        let tmp = TempDir::new("dmarc-defer");
+        let (sink, db) = sink_seeing(
+            tmp.path(),
+            &[
+                ("_dmarc.remote.test", TxtAnswer::Text("v=DMARC1; p=reject")),
+                ("remote.test", TxtAnswer::Failure),
+            ],
+        )
+        .await;
+        let refusal = accept_message(&sink, "alice@remote.test", &["a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::Temporary));
+        assert_eq!(accepted_messages(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn a_trusted_peer_is_not_held_to_the_senders_policy() {
+        // A backup MX: SPF fails for everything it passes on.
+        let tmp = TempDir::new("dmarc-trusted");
+        let (mut sink, _db) = sink_seeing(tmp.path(), forged_under!("reject")).await;
+        sink.abuse = Arc::new(Abuse {
+            blocklists: Vec::new(),
+            trusted: ["192.0.2.10".parse().unwrap()].into_iter().collect(),
+            greylist_seconds: 0,
+            scanner: None,
+            resolver: Arc::new(pigeon_dns::SystemResolver::offline()),
+        });
+        accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("a trusted peer was refused");
+    }
+
+    #[tokio::test]
+    async fn a_returning_bounce_is_exempt_from_its_domains_policy() {
+        let tmp = TempDir::new("dmarc-bounce");
+        // The path is issued before the policy exists, by an ordinary message.
+        let (mut sink, db) = queued_sink(tmp.path());
+        let issued = return_path_for(&sink, &db, "alice@remote.test").await;
+        sink.auth.pipeline = Arc::new(pigeon_auth::pipeline::Pipeline::new(
+            pigeon_testkit::dns::verifier_with_txt(forged_under!("reject")).await,
+            "pigeon.test",
+        ));
+
+        accept_message(&sink, "", &[issued.as_str()])
+            .await
+            .expect("an unsigned bounce to a return path was refused");
+
+        // The null sender alone does not exempt anything.
+        let refusal = accept_message(&sink, "", &["a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::DmarcRejected));
+        let refusal = accept_message(&sink, "", &[issued.as_str(), "a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::DmarcRejected));
+        assert_eq!(accepted_messages(&db), 2);
+    }
+
+    /// The answer to one `RCPT TO`, for a message from `sender`.
+    async fn recipient_answer(
+        sink: &SpoolSink,
+        sender: &str,
+        recipient: &str,
+    ) -> (Transaction, Recipient) {
+        let mut txn = sink.begin("192.0.2.10:2525".parse().unwrap(), sender, None);
+        let answer = sink.accepts_recipient(&mut txn, recipient, &[]).await;
+        (txn, answer)
+    }
+
+    /// Forward one message from `sender`, and return the path it left under.
+    async fn return_path_for(sink: &SpoolSink, db: &Path, sender: &str) -> String {
+        accept_message(sink, sender, &["a@example.com"])
+            .await
+            .expect("the message should be accepted");
+        pigeon_db::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT return_path FROM message ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A VERP sender: far too long to carry inside a 64-octet local part.
+    const LONG_SENDER: &str =
+        "bounces+4821193-7f3a-subscriber=forwarded.example@em1234.newsletter-platform.example";
+
+    #[tokio::test]
+    async fn a_bounce_to_a_return_path_reaches_the_original_sender() {
+        let tmp = TempDir::new("bounce-home");
+        let (sink, db) = queued_sink_for(
+            tmp.path(),
+            vec![test_domain("example.com", "mailbox@provider.example")],
+        );
+
+        for sender in ["alice@remote.test", LONG_SENDER] {
+            let issued = return_path_for(&sink, &db, sender).await;
+            let (local, _) = issued.rsplit_once('@').unwrap();
+            assert!(local.len() <= 64, "{issued} does not fit in a local part");
+
+            // Lower-cased, as some mail servers return it.
+            for returned in [issued.clone(), issued.to_ascii_lowercase()] {
+                accept_message(&sink, "", &[returned.as_str()])
+                    .await
+                    .unwrap_or_else(|e| panic!("a bounce to {returned} was refused: {e:?}"));
+                let conn = pigeon_db::open(&db).unwrap();
+                let (destination, envelope_sender): (String, String) = conn
+                    .query_row(
+                        "SELECT d.destination, m.return_path
+                           FROM message m JOIN delivery d ON d.message_id = m.id
+                          ORDER BY m.id DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(destination, sender);
+                assert_eq!(envelope_sender, "", "a bounce of the bounce could loop");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_bounce_to_an_issued_return_path_is_accepted() {
+        // Anything looser and the host relays for strangers.
+        let tmp = TempDir::new("bounce-refused");
+        let (sink, db) = queued_sink_for(
+            tmp.path(),
+            vec![test_domain("example.com", "mailbox@provider.example")],
+        );
+        let issued = return_path_for(&sink, &db, "alice@remote.test").await;
+        let stored = return_path_for(&sink, &db, LONG_SENDER).await;
+
+        for path in [&issued, &stored] {
+            let (_, answer) = recipient_answer(&sink, "mallory@evil.example", path).await;
+            assert_eq!(answer, Recipient::Reject, "a named sender used {path}");
+        }
+
+        for forged in [
+            "SRS0=AAAAAAAA=AAA=victim.example=bob@pigeon.test",
+            "SRS1=AAAAAAAA=hop.example==x=y=victim.example=bob@pigeon.test",
+            "SRSL=AAAAAAAAAAAAAAAA@pigeon.test",
+            "SRSL=@pigeon.test",
+            "SRS0=@pigeon.test",
+        ] {
+            let (_, answer) = recipient_answer(&sink, "", forged).await;
+            assert_ne!(answer, Recipient::Accept, "{forged} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_return_path_expires_with_its_window() {
+        let tmp = TempDir::new("stored-path-expiry");
+        let (sink, db) = queued_sink_for(
+            tmp.path(),
+            vec![test_domain("example.com", "mailbox@provider.example")],
+        );
+        let stored = return_path_for(&sink, &db, LONG_SENDER).await;
+        let runtime = sink.auth.runtime.pin();
+        let conn = sink.queue.conn.lock().await;
+
+        let late = unix_now() + return_path::WINDOW_SECONDS + 60;
+        assert!(return_path::reverse(&runtime.srs, &conn, &stored, unix_now()).is_ok());
+        assert!(return_path::reverse(&runtime.srs, &conn, &stored, late).is_err());
+
+        let window = return_path::WINDOW_SECONDS;
+        let forget = |now| pigeon_spool::return_path::forget_expired(&conn, window, now).unwrap();
+        assert_eq!(forget(unix_now()), 0, "a live return path was forgotten");
+        assert_eq!(forget(late), 1);
+    }
+
+    /// Port 587 for `example.com`, with one application granted
+    /// `alice@example.com`. Returns the sink, the database and the principal as
+    /// the session carries it.
+    fn submission_fixture(
+        dir: &Path,
+        outbound_enabled: bool,
+    ) -> (submission::SubmissionSink, PathBuf, String) {
+        let mut domain = test_domain("example.com", "mailbox@provider.example");
+        domain.gate.outbound_enabled = outbound_enabled;
+        let (inbound, db) = queued_sink_for(dir, vec![domain.clone()]);
+
+        let conn = pigeon_db::open(&db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO domain(id, name, status, created_at, updated_at)
+                  VALUES(1, 'example.com', 'active', 1, 1);
+             INSERT INTO sender_identity(domain_id, local, created_at) VALUES(1, 'alice', 1);
+             INSERT INTO principal(id, name, username, password_hash, created_at)
+                  VALUES(7, 'laptop', 'pg_laptop', 'unused', 1);
+             INSERT INTO principal_grant(principal_id, domain_id, local, created_at)
+                  VALUES(7, 1, 'alice', 1);",
+        )
+        .unwrap();
+
+        let sink = submission::SubmissionSink {
+            spool: inbound.spool.clone(),
+            queue: inbound.queue.clone(),
+            auth: auth_for(vec![domain], true),
+            counter: Arc::new(AtomicU64::new(0)),
+            boot: 1,
+            limits: Arc::new(submission::Limits::new(0, 0)),
+            disk: Arc::clone(&inbound.disk),
+            password_checks: Arc::new(Semaphore::new(submission::MAX_PASSWORD_CHECKS)),
+        };
+        (sink, db, "7:pg_laptop".into())
+    }
+
+    /// Submit one message: `asked` is every `RCPT TO`, `held` the ones the
+    /// session kept.
+    async fn submit_as(
+        sink: &submission::SubmissionSink,
+        principal: &str,
+        header: &str,
+        asked: &[&str],
+        held: &[&str],
+    ) -> Result<String, DataError> {
+        let peer: SocketAddr = "192.0.2.10:2525".parse().unwrap();
+        let mut txn = sink.begin(peer, "alice@example.com", Some(principal));
+        for recipient in asked {
+            let answer = sink.accepts_recipient(&mut txn, recipient, &[]).await;
+            assert_eq!(answer, Recipient::Accept, "{recipient}");
+        }
+        let message = Message {
+            envelope: Envelope {
+                sender: "alice@example.com".into(),
+                recipients: held.iter().map(ToString::to_string).collect(),
+            },
+            peer: peer.ip(),
+            helo: "laptop".into(),
+            received: "Received: from laptop\r\n".into(),
+            body: format!("{header}\r\nSubject: hi\r\n\r\nbody\r\n").into_bytes(),
+        };
+        sink.deliver(txn, message).await
+    }
+
+    fn queued_destinations(db: &Path) -> Vec<String> {
+        let conn = pigeon_db::open(db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT destination FROM delivery ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[tokio::test]
+    async fn a_submission_is_signed_and_goes_only_to_acknowledged_recipients() {
+        let tmp = TempDir::new("submit");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), true);
+
+        // The third was refused by the session's recipient cap, and the last
+        // one is an alias on a domain carried here.
+        let asked = ["bob@far.example", "eve@far.example", "hello@example.com"];
+        let held = ["bob@far.example", "hello@example.com"];
+        let id = submit_as(&sink, &laptop, "From: <alice@example.com>", &asked, &held)
+            .await
+            .expect("a granted submission was refused");
+
+        assert_eq!(
+            queued_destinations(&db),
+            ["bob@far.example", "mailbox@provider.example"]
+        );
+        let sent = std::fs::read_to_string(tmp.path().join(format!("{id}.eml"))).unwrap();
+        assert!(sent.starts_with("DKIM-Signature:"), "not signed:\n{sent}");
+        assert!(sent.contains("d=example.com"), "{sent}");
+        for foreign in ["Authentication-Results:", "ARC-Seal:"] {
+            assert!(!sent.contains(foreign), "{foreign} on originated mail");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_submission_needs_a_grant_an_author_and_a_domain_that_may_send() {
+        let to = ["bob@far.example"];
+        let refused = |result: Result<String, DataError>, why: &str| {
+            assert!(
+                matches!(result, Err(DataError::Rejected)),
+                "{why}: {result:?}"
+            );
+        };
+
+        let tmp = TempDir::new("submit-refused");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), true);
+        for header in [
+            "From: ceo@example.com",
+            "FROM: ceo@example.com",
+            "From: \"CEO, Example\" <ceo@example.com>",
+            "From: alice@example.com\r\nSender: ceo@example.com",
+            // A bare CR hides the second header until line endings are fixed.
+            "X: y\rFrom: ceo@example.com",
+            "To: bob@far.example",
+        ] {
+            refused(submit_as(&sink, &laptop, header, &to, &to).await, header);
+        }
+
+        // Disabled while its connection is open.
+        pigeon_db::open(&db)
+            .unwrap()
+            .execute("UPDATE principal SET enabled = 0", [])
+            .unwrap();
+        let ours = "From: alice@example.com";
+        refused(submit_as(&sink, &laptop, ours, &to, &to).await, "disabled");
+        assert!(queued_destinations(&db).is_empty());
+
+        let tmp = TempDir::new("submit-off");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), false);
+        refused(
+            submit_as(&sink, &laptop, ours, &to, &to).await,
+            "sending is off",
+        );
+        assert!(queued_destinations(&db).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_submission_is_reported_to_whoever_sent_it() {
+        // To the address itself, through the routing rules when it is on a
+        // domain carried here: that domain's mail exchanger is this machine.
+        let tmp = TempDir::new("submit-report");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), true);
+        let to = ["bob@far.example"];
+        submit_as(&sink, &laptop, "From: alice@example.com", &to, &to)
+            .await
+            .unwrap();
+        pigeon_db::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE delivery SET state = 'failed', terminal_at = 1, next_attempt_at = NULL,
+                                     last_code = 550, last_response = 'no such user',
+                                     notification = 'owed'",
+                [],
+            )
+            .unwrap();
+
+        let runtime = sink.auth.runtime.pin();
+        let reports = notify::run_once(
+            &sink.queue,
+            &sink.spool,
+            &runtime,
+            "pigeon.test",
+            unix_now(),
+        )
+        .await;
+        assert_eq!(reports, 1);
+        assert_eq!(
+            queued_destinations(&db),
+            ["bob@far.example", "mailbox@provider.example"]
+        );
     }
 
     // ------------------------------------------------------ the delivery loop
@@ -2265,7 +2834,10 @@ mod tests {
             let spool_id = pigeon_spool::SpoolId::new(&format!("msg-{i}")).unwrap();
             if write_bodies {
                 spool
-                    .install(&spool_id, &[b"From: <a@remote.test>\r\n\r\nbody\r\n"])
+                    .install(
+                        &spool.begin(&spool_id),
+                        &[b"From: <a@remote.test>\r\n\r\nbody\r\n"],
+                    )
                     .await
                     .unwrap();
             }
@@ -2290,13 +2862,7 @@ mod tests {
 
         let deliverer = delivery::Deliverer::start(delivery::DeliveryConfig {
             queue: queue.clone(),
-            srs: Arc::new(pigeon_auth::Srs::new(
-                pigeon_auth::KeyRing::parse(
-                    "1 2026-01-01T00:00:00Z - AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-                )
-                .unwrap(),
-                "pigeon.test",
-            )),
+            runtime: auth_for(Vec::new(), false).runtime,
             hostname: "pigeon.test".into(),
             spool,
             forwarding: Forwarding {
@@ -2722,6 +3288,74 @@ mod tests {
         );
     }
 
+    /// Copy a row under new values for some columns, and return its id.
+    fn copy_row(conn: &rusqlite::Connection, table: &str, changed: &[(&str, String)]) -> i64 {
+        let columns: Vec<String> = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|column: &String| column != "id")
+            .collect();
+        let values: Vec<String> = columns
+            .iter()
+            .map(|column| {
+                changed
+                    .iter()
+                    .find(|(name, _)| name == column)
+                    .map_or_else(|| column.clone(), |(_, value)| value.clone())
+            })
+            .collect();
+        conn.execute(
+            &format!(
+                "INSERT INTO {table} ({}) SELECT {} FROM {table} ORDER BY id LIMIT 1",
+                columns.join(","),
+                values.join(",")
+            ),
+            [],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn a_backlog_does_not_keep_delivered_bodies_on_the_disk() {
+        let tmp = TempDir::new("release-backlog");
+        let (peer_addr, _t) = pigeon_testkit::Peer::accepting().spawn().await;
+        let (queue, deliverer) =
+            delivery_fixture(tmp.path(), peer_addr, &["a@example.net"], 1, true).await;
+        deliverer.stop();
+
+        {
+            let conn = queue.conn.lock().await;
+            conn.execute("UPDATE delivery SET state='queued', terminal_at=NULL", [])
+                .unwrap();
+            let mut newest = 0;
+            for n in 0..250 {
+                newest = copy_row(
+                    &conn,
+                    "message",
+                    &[("spool_id", format!("'{n:010}-0001-01'"))],
+                );
+                copy_row(&conn, "delivery", &[("message_id", newest.to_string())]);
+            }
+            conn.execute(
+                "UPDATE delivery SET state='delivered', terminal_at=1, next_attempt_at=NULL
+                  WHERE message_id = ?1",
+                [newest],
+            )
+            .unwrap();
+        }
+
+        let spool = pigeon_spool::Spool::new(tmp.path().to_path_buf());
+        assert_eq!(
+            notify::release_bodies(&queue, &spool, unix_now()).await,
+            1,
+            "a delivered body behind 250 waiting messages was not released"
+        );
+    }
+
     #[tokio::test]
     async fn a_body_is_not_released_while_a_report_is_owed() {
         // The report quotes the original headers, so the body outlives the
@@ -2990,7 +3624,8 @@ mod tests {
     fn prepared_group(id: &str, group: routing::Group) -> Prepared {
         Prepared {
             id: id.to_string(),
-            spool_id: pigeon_spool::SpoolId::new(id).unwrap(),
+            pending: pigeon_spool::Spool::new("unused")
+                .begin(&pigeon_spool::SpoolId::new(id).unwrap()),
             group,
             size: 10,
             outcome: None,
@@ -3693,7 +4328,7 @@ mod tests {
 
         let deliverer = delivery::Deliverer::start(delivery::DeliveryConfig {
             queue,
-            srs: Arc::clone(&auth.runtime.pin().srs),
+            runtime: Arc::clone(&auth.runtime),
             hostname: "pigeon.test".into(),
             spool,
             forwarding: Forwarding {
@@ -3716,25 +4351,10 @@ mod tests {
             secrets: dir.to_path_buf(),
         });
 
-        // The same return-path check production installs (R-4): a sender whose
-        // rewritten address will not fit is refused at `RCPT`, which is the
-        // last moment that refusal is the upstream MTA's problem.
-        let checked = Arc::clone(&auth.runtime);
-        let return_path = Some(Arc::new(move |sender: &str| {
-            let srs = Arc::clone(&checked.pin().srs);
-            let (local, domain) = sender.rsplit_once('@').unwrap_or((sender, ""));
-            match srs.forward(local, domain, pigeon_auth::Day::now()) {
-                Err(pigeon_auth::SrsError::TooLong { octets }) => Err(octets),
-                _ => Ok(()),
-            }
-        })
-            as Arc<pigeon_smtp::server::SharedReturnPathCheck>);
-
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let config = ServerConfig {
             hostname: "pigeon.test".into(),
-            return_path,
             ..ServerConfig::default()
         };
         tokio::spawn(async move {
@@ -4959,49 +5579,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sender_that_cannot_be_rewritten_is_refused_at_rcpt() {
-        // R-4. A return path that will not fit in a 64-octet local part is a
-        // failure Pigeon can predict, so it is answered during the
-        // conversation — where the refusal is still the upstream MTA's
-        // problem. After the `250` the only remaining answer is a bounce
-        // Pigeon has to generate and deliver itself.
-        let tmp = TempDir::new("e2e-srs-length");
-        let (peer_addr, _transcript) = pigeon_testkit::Peer::accepting().spawn().await;
-        let (addr, _spool, _deliverer) = spawn_daemon(tmp.path(), peer_addr).await;
-
-        let long = format!("{}@a-fairly-long-domain.example", "x".repeat(60));
-
-        let mut c = pigeon_testkit::RawClient::connect(addr)
-            .await
-            .expect("connect");
-        c.read_reply().await.expect("banner");
-        c.send(b"EHLO sender.test\r\n").await.unwrap();
-        c.read_reply().await.unwrap();
-        c.send(format!("MAIL FROM:<{long}>\r\n").as_bytes())
-            .await
-            .unwrap();
-        assert_eq!(
-            c.read_reply().await.expect("mail reply").0,
-            250,
-            "the sender is only a problem for a recipient that would be forwarded"
-        );
-        c.send(b"RCPT TO:<hello@example.com>\r\n").await.unwrap();
-        let (code, text) = c.read_reply().await.expect("rcpt reply");
-        assert_eq!(
-            code / 100,
-            5,
-            "an unrewritable sender was not refused at RCPT: {code} {text}"
-        );
-
-        // And nothing was taken on: no rows, so no obligation to report.
-        let conn = pigeon_db::open(&tmp.path().join("pigeon.db")).unwrap();
-        let messages: i64 = conn
-            .query_row("SELECT count(*) FROM message", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(messages, 0, "a refused sender still reached the queue");
-    }
-
-    #[tokio::test]
     async fn a_refused_recipient_never_reaches_the_spool() {
         let tmp = TempDir::new("e2e-refused");
         let (peer_addr, transcript) = pigeon_testkit::Peer::accepting().spawn().await;
@@ -5426,8 +6003,12 @@ mod tests {
     #[tokio::test]
     async fn the_spool_survey_separates_messages_from_abandoned_temporaries() {
         let tmp = TempDir::new("survey");
-        pigeon_spool::Spool::new(tmp.path().to_path_buf())
-            .install(&pigeon_spool::SpoolId::new("a").unwrap(), &[b"one"])
+        let spool = pigeon_spool::Spool::new(tmp.path().to_path_buf());
+        spool
+            .install(
+                &spool.begin(&pigeon_spool::SpoolId::new("a").unwrap()),
+                &[b"one"],
+            )
             .await
             .unwrap();
         // What a crash between create and link leaves.

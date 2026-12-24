@@ -21,6 +21,8 @@ pub struct Applied {
     pub aliases_replaced: usize,
     pub catchalls_set: usize,
     pub keys_generated: usize,
+    /// Keys found in the keys directory and used for a new domain.
+    pub keys_reused: usize,
     pub unchanged: usize,
 }
 
@@ -89,8 +91,10 @@ from_error!(pigeon_route::LoadError, Load);
 from_error!(rusqlite::Error, Sqlite);
 from_error!(pigeon_auth::DkimError, Dkim);
 
-/// A key generated for a new domain, held until the transaction commits.
+/// A key for a new domain, held until the transaction commits.
 struct PreparedKey {
+    /// Written by this run, so removed again if the run fails.
+    generated: bool,
     domain: String,
     selector: &'static str,
     file: String,
@@ -119,7 +123,8 @@ pub fn apply(
 
     match outcome {
         Ok(mut applied) => {
-            applied.keys_generated = written.len();
+            applied.keys_generated = written.iter().filter(|key| key.generated).count();
+            applied.keys_reused = written.len() - applied.keys_generated;
             Ok(applied)
         }
         Err(e) => {
@@ -143,7 +148,7 @@ pub fn apply(
     }
 }
 
-/// Generate and durably write one key per new domain.
+/// Find or generate one key per new domain, durable before this returns.
 fn prepare_keys(
     keys_root: &Path,
     prepared: &Prepared,
@@ -153,6 +158,11 @@ fn prepare_keys(
     let selector = pigeon_auth::dkim::DEFAULT_SELECTOR;
 
     for domain in &prepared.new_domains {
+        if let Some(copied) = copied_key(keys_root, domain, selector)? {
+            written.push(copied);
+            continue;
+        }
+
         let pair = pigeon_auth::KeyPair::generate(pigeon_auth::dkim::DEFAULT_BITS)?;
         let file = format!("{domain}.{selector}.{}.key", nonce());
         let path = keys_root.join(&file);
@@ -163,6 +173,7 @@ fn prepare_keys(
         })?;
 
         written.push(PreparedKey {
+            generated: true,
             domain: domain.clone(),
             selector,
             file,
@@ -171,6 +182,59 @@ fn prepare_keys(
         });
     }
     Ok(())
+}
+
+/// The key another node made for this domain, when it has been copied here.
+///
+/// A second node has to sign with the key that DNS publishes. More than one
+/// candidate is refused, because only DNS says which is in use.
+fn copied_key(
+    keys_root: &Path,
+    domain: &str,
+    selector: &'static str,
+) -> Result<Option<PreparedKey>, ApplyError> {
+    let prefix = format!("{domain}.{selector}.");
+    let unreadable = |source| ApplyError::Io {
+        path: keys_root.to_path_buf(),
+        source,
+    };
+
+    let mut found: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(keys_root).map_err(unreadable)? {
+        let name = entry.map_err(unreadable)?.file_name();
+        if let Some(name) = name.to_str()
+            && let Some(rest) = name.strip_prefix(&prefix)
+            && let Some(unique) = rest.strip_suffix(".key")
+            && !unique.contains('.')
+        {
+            found.push(name.to_owned());
+        }
+    }
+    found.sort();
+
+    match found.as_slice() {
+        [] => Ok(None),
+        [file] => {
+            let path = keys_root.join(file);
+            Ok(Some(PreparedKey {
+                generated: false,
+                domain: domain.to_owned(),
+                selector,
+                file: file.clone(),
+                public: pigeon_auth::dkim::public_from_private_file(&path)?,
+                path,
+            }))
+        }
+        several => Err(ApplyError::Io {
+            path: keys_root.to_path_buf(),
+            source: std::io::Error::other(format!(
+                "{domain} has {} keys here: {}. Keep the one its DNS record matches and \
+                 move the others away.",
+                several.len(),
+                several.join(", ")
+            )),
+        }),
+    }
 }
 
 /// Steps 5 and 6.
@@ -355,7 +419,7 @@ fn remove_keys(written: &[PreparedKey]) -> Vec<PathBuf> {
     let mut failed = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
 
-    for key in written {
+    for key in written.iter().filter(|key| key.generated) {
         match std::fs::remove_file(&key.path) {
             Ok(()) => {
                 if let Some(dir) = key.path.parent()

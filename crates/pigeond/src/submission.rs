@@ -15,20 +15,21 @@
 //! 2. **No TLS, no authentication.** Enforced in the session: `AUTH` is not
 //!    offered or accepted in the clear.
 //! 3. **The sender must be granted.** A principal may only use addresses its
-//!    grants name. Without this, one compromised credential sends as everybody
-//!    on the host.
+//!    grants name, in the envelope and in the `From:` and `Sender:` headers.
+//!    Without this, one compromised credential sends as everybody on the host.
+//! 4. **The domain must allow it.** Its DNS has been confirmed and an operator
+//!    has turned sending on (`pigeon domain outbound <domain> on`).
 //!
-//! Recipients are *not* checked against the routing table: relaying to
-//! arbitrary destinations is the point of submission. What bounds it is who is
-//! sending, not where to.
+//! Recipients may be anywhere: relaying to arbitrary destinations is the point
+//! of submission, and what bounds it is who is sending. One on a domain carried
+//! here follows that domain's routing rules, because its mail exchanger is this
+//! machine.
 //!
-//! # Signed as the sender's domain
+//! # Signed as the author's domain
 //!
-//! A submitted message is signed with the key of the domain in the envelope
-//! sender, which is a domain this host carries — that is what the grant
-//! guarantees. Unlike forwarding there is no `From:` rewriting: the sender is
-//! already using an address on their own domain, so alignment holds without
-//! touching the header.
+//! A submitted message is signed with the key of the domain in its `From:`
+//! header, the one DMARC compares a signature with. That is a domain this host
+//! carries, which is what the grant guarantees.
 
 use std::sync::Arc;
 
@@ -46,7 +47,17 @@ pub struct SubmissionSink {
     pub boot: u32,
     /// Per-principal rate limits, shared across connections.
     pub limits: Arc<Limits>,
+    pub disk: Arc<crate::Disk>,
+    /// Bounds concurrent password checks: see [`MAX_PASSWORD_CHECKS`].
+    pub password_checks: Arc<tokio::sync::Semaphore>,
 }
+
+/// How many passwords are checked at once.
+///
+/// Argon2 is slow and takes megabytes on purpose, and anybody can make this
+/// host run it. The bound is what keeps a flood of guesses from taking every
+/// core and the memory with it.
+pub const MAX_PASSWORD_CHECKS: usize = 2;
 
 /// What one mail transaction on the submission port knows.
 pub struct Transaction {
@@ -55,7 +66,7 @@ pub struct Transaction {
     /// Who is sending. `None` is unauthenticated, which cannot reach `DATA`.
     pub principal: Option<Principal>,
     pub sender: String,
-    pub recipients: Vec<String>,
+    plan: routing::Plan,
 }
 
 /// An authenticated application, resolved once at `AUTH`.
@@ -96,11 +107,15 @@ impl MessageSink for SubmissionSink {
             // credential up again mid-transaction.
             principal: principal.and_then(Principal::parse),
             sender: sender.to_string(),
-            recipients: Vec::new(),
+            plan: routing::Plan::default(),
         }
     }
 
     async fn accepts_connection(&self, _peer: std::net::SocketAddr) -> Connection {
+        if !self.disk.has_room() {
+            tracing::error!("refusing submissions: the spool filesystem is nearly full");
+            return Connection::Refuse("insufficient storage".into());
+        }
         Connection::Accept
     }
 
@@ -111,37 +126,47 @@ impl MessageSink for SubmissionSink {
     /// real, and an attacker with a list of names learns them without guessing
     /// a single password.
     async fn authenticate(&self, username: &str, password: &str) -> Option<String> {
-        let conn = self.queue.conn.lock().await;
-
-        let found = pigeon_db::repo::password_hash_for(&conn, username)
-            .ok()
-            .flatten();
-
+        let found = {
+            let conn = self.queue.conn.lock().await;
+            pigeon_db::repo::password_hash_for(&conn, username)
+                .ok()
+                .flatten()
+        };
         let (id, hash) = match found {
             Some((id, hash)) => (Some(id), hash),
             None => (None, pigeon_auth::credential::dummy_hash().to_string()),
         };
 
-        let ok = pigeon_auth::credential::verify(password, &hash).unwrap_or(false);
+        // Off the queue's connection and off the async threads. Every message
+        // on port 25 needs that connection, so holding it here would let
+        // strangers guessing passwords stop the host's mail.
+        let permit = Arc::clone(&self.password_checks)
+            .acquire_owned()
+            .await
+            .ok()?;
+        let password = zeroize::Zeroizing::new(password.to_string()); // copy: crosses to a blocking thread
+        let ok = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pigeon_auth::credential::verify(&password, &hash).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
 
-        match (ok, id) {
-            (true, Some(id)) => {
-                // Best effort: a credential that worked is a fact about the
-                // past, and failing to record it must not fail the
-                // authentication that just succeeded.
-                let _ = pigeon_db::repo::touch_principal(&conn, id);
-                Some(format!("{id}:{username}"))
-            }
-            // The verification ran either way, which is the point.
-            _ => None,
-        }
+        // The verification ran either way, which is the point.
+        let id = id.filter(|_| ok)?;
+
+        // Best effort: a credential that worked is a fact about the past, and
+        // failing to record it must not fail the authentication that just
+        // succeeded.
+        let conn = self.queue.conn.lock().await;
+        let _ = pigeon_db::repo::touch_principal(&conn, id);
+        Some(format!("{id}:{username}"))
     }
 
-    /// Recipients are accepted without consulting routing.
+    /// Record where a recipient goes.
     ///
     /// Relaying to arbitrary destinations is what submission is *for*. What
-    /// bounds this port is who may send, checked at `MAIL FROM` and again
-    /// before the message is queued.
+    /// bounds this port is who may send, checked before the message is queued.
     async fn accepts_recipient(
         &self,
         transaction: &mut Self::Transaction,
@@ -156,11 +181,15 @@ impl MessageSink for SubmissionSink {
             return Recipient::Reject;
         }
 
-        if pigeon_types::Address::parse(address).is_err() {
-            return Recipient::Reject;
+        match routing::onward(&transaction.runtime.snapshot, address) {
+            Ok(destinations) => {
+                let domain = domain_of(&transaction.sender);
+                transaction.plan.record(address, domain, destinations);
+                Recipient::Accept
+            }
+            Err(routing::Refusal::NoSuchUser) => Recipient::Reject,
+            Err(routing::Refusal::NotAccepting) => Recipient::Defer,
         }
-        transaction.recipients.push(address.to_string());
-        Recipient::Accept
     }
 
     async fn deliver(
@@ -205,8 +234,13 @@ impl Limits {
         }
     }
 
-    /// Take one token, or refuse.
-    pub fn allow(&self, principal_id: i64) -> bool {
+    /// Take one token per recipient, or refuse.
+    ///
+    /// Per recipient because that is what a compromised credential sends: one
+    /// message to a hundred people is a hundred deliveries. The bucket may go
+    /// below zero, so a message to more people than the burst allows is sent
+    /// once and paid for by waiting, rather than refused for ever.
+    pub fn allow(&self, principal_id: i64, recipients: usize) -> bool {
         if self.per_hour == 0 {
             return true;
         }
@@ -227,7 +261,7 @@ impl Limits {
         bucket.last = now;
 
         if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
+            bucket.tokens -= recipients as f64;
             true
         } else {
             false
@@ -247,97 +281,73 @@ impl SubmissionSink {
             return Err(DataError::Temporary);
         };
 
-        // Checked again here, not only at `MAIL FROM`. The envelope that
-        // reaches this point is the one the message will be sent with, and a
-        // policy checked once at the start of a conversation is a policy that
-        // trusts everything in between.
-        let conn = self.queue.conn.lock().await;
-        let permitted =
-            pigeon_db::repo::may_send_as(&conn, principal.id, &transaction.sender).unwrap_or(false);
-        drop(conn);
-
-        if !permitted {
-            tracing::warn!(
-                principal = %principal.name,
-                sender = %transaction.sender,
-                "refusing a submission: the sender is not granted to this application"
-            );
-            return Err(DataError::Rejected);
-        }
-
-        // The header the recipient actually sees. An application granted
-        // `alice@example.com` that submits with `From: ceo@example.com` has
-        // authenticated as itself and is sending as somebody else — the
-        // envelope check alone does not catch it, because DMARC and every
-        // human read the header.
+        // Every address the message claims to be from: the envelope's, and the
+        // ones a recipient is shown. An application granted `alice@example.com`
+        // that submits with `From: ceo@example.com` has authenticated as itself
+        // and is sending as somebody else.
         //
-        // Compared on the whole address rather than the domain: a grant is per
-        // identity, and "anyone on the domain may claim any address on it" is
-        // exactly the property the per-address grant exists to deny.
-        if let Some(from) = header_from(&message.body) {
-            let permitted = {
-                let conn = self.queue.conn.lock().await;
-                pigeon_db::repo::may_send_as(&conn, principal.id, &from).unwrap_or(false)
-            };
-            if !permitted {
-                tracing::warn!(
-                    principal = %principal.name,
-                    %from,
-                    "refusing a submission: the From: header is not granted to this application"
-                );
+        // Checked against the bytes that will be sent, after line endings are
+        // normalised. A header hidden behind a bare CR is otherwise invisible
+        // here and visible to the receiver.
+        let payload = pigeon_auth::verify::Received::new(&message.body).normalise();
+        let authors = match Authors::read(payload.as_bytes()) {
+            Ok(authors) => authors,
+            Err(why) => {
+                tracing::warn!(principal = %principal.name, why, "refusing a submission");
                 return Err(DataError::Rejected);
             }
+        };
+        let claimed = [
+            Some(&transaction.sender),
+            Some(&authors.from),
+            authors.sender.as_ref(),
+        ];
+        for address in claimed.into_iter().flatten() {
+            self.may_send_as(&transaction.runtime, &principal, address)
+                .await?;
         }
 
-        if !self.limits.allow(principal.id) {
+        // The envelope as the session holds it, never the list of addresses
+        // that were asked about: a recipient refused by the cap was in that
+        // list and was never acknowledged.
+        let recipients = &message.envelope.recipients;
+        let group = match transaction.plan.groups(recipients) {
+            Ok(mut groups) if groups.len() == 1 => groups.remove(0),
+            Ok(groups) => {
+                tracing::error!(groups = groups.len(), "a submission did not form one group");
+                return Err(DataError::Temporary);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "a recipient was acknowledged without a decision");
+                return Err(DataError::Temporary);
+            }
+        };
+
+        if !self.limits.allow(principal.id, recipients.len()) {
             tracing::warn!(principal = %principal.name, "rate limiting a submission");
             return Err(DataError::Temporary);
         }
 
         let id = self.next_id();
 
-        // Signed as the sender's own domain, with no `From:` rewriting: the
-        // sender is already using an address on a domain this host carries —
-        // which is what the grant guarantees — so alignment holds without
-        // touching the header.
-        let domain = transaction
-            .sender
-            .rsplit_once('@')
-            .map(|(_, d)| d.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        let signing: &[pigeon_auth::pipeline::SigningKey] = transaction
+        let signing = transaction
             .runtime
             .keys
-            .get(&domain)
+            .get(&domain_of(&authors.from).to_ascii_lowercase())
             .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
-        let envelope_view = pigeon_auth::verify::Envelope {
-            client_ip: message.peer,
-            helo: &message.helo,
-            mail_from: &transaction.sender,
-            host_domain: "",
-        };
-
-        let processed = match self
-            .auth
-            .pipeline
-            .process(
-                &message.body,
-                &envelope_view,
-                &message.received,
-                &pigeon_auth::pipeline::Rewrite::Preserve,
-                signing,
-            )
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                tracing::error!(%id, error = %e, "cannot sign a submitted message");
-                return Err(DataError::Temporary);
-            }
-        };
+            .unwrap_or_default();
+        let payload =
+            match self
+                .auth
+                .pipeline
+                .originate(payload.as_bytes(), &message.received, signing)
+            {
+                Ok(signed) => signed,
+                Err(e) => {
+                    tracing::error!(%id, error = %e, "cannot sign a submitted message");
+                    return Err(DataError::Temporary);
+                }
+            };
 
         let spool_id = match pigeon_spool::SpoolId::new(&id) {
             Ok(s) => s,
@@ -347,23 +357,11 @@ impl SubmissionSink {
             }
         };
 
-        let payload = processed.payload.as_bytes().to_vec();
-        if let Err(e) = self.spool.install(&spool_id, &[&payload]).await {
+        // Held to the end of this function, past the queue transaction.
+        let pending = self.spool.begin(&spool_id);
+        if let Err(e) = self.spool.install(&pending, &[payload.as_bytes()]).await {
             tracing::error!(%id, error = %e, "could not spool a submitted message");
             return Err(DataError::Temporary);
-        }
-
-        // One delivery per recipient, deduplicated the same way the forwarding
-        // path deduplicates destinations: two `RCPT`s for one mailbox are one
-        // delivery, and both are still named in a report.
-        let mut group = routing::Group {
-            domain,
-            recipients: Vec::new(),
-            destinations: Vec::new(),
-        };
-        for (n, recipient) in transaction.recipients.iter().enumerate() {
-            group.recipients.push(recipient.clone());
-            group.add_destination_public(recipient, n);
         }
 
         let acceptance = pigeon_spool::accept::Acceptance {
@@ -372,7 +370,7 @@ impl SubmissionSink {
             // through SRS, because this host is the origin rather than a hop.
             return_path: transaction.sender.clone(),
             original_sender: transaction.sender.clone(),
-            size_bytes: payload.len() as i64,
+            size_bytes: payload.as_bytes().len() as i64,
             routing_revision: transaction.runtime.revision,
             routing_fingerprint: transaction.runtime.fingerprint.to_vec(),
             original_recipients: group.recipients.clone(),
@@ -398,21 +396,60 @@ impl SubmissionSink {
                     %id,
                     principal = %principal.name,
                     from = %transaction.sender,
-                    recipients = transaction.recipients.len(),
+                    recipients = recipients.len(),
                     "submitted"
                 );
                 Ok(id)
             }
             Err(failure) => {
                 if failure.spool_may_be_removed() {
-                    let _ = self
-                        .spool
-                        .remove(&pigeon_spool::SpoolId::new(&id).unwrap())
-                        .await;
+                    // A file left behind is an orphan the sweep collects.
+                    let _ = self.spool.remove(pending.id()).await;
                 }
                 tracing::error!(%id, error = %failure, "could not queue a submitted message");
                 Err(DataError::Temporary)
             }
+        }
+    }
+
+    /// Whether this application may send as `address` right now.
+    ///
+    /// Asked when the message arrives and not only at `MAIL FROM`: a policy
+    /// checked once at the start of a conversation trusts everything after it.
+    async fn may_send_as(
+        &self,
+        runtime: &crate::Runtime,
+        principal: &Principal,
+        address: &str,
+    ) -> Result<(), DataError> {
+        let granted = {
+            let conn = self.queue.conn.lock().await;
+            pigeon_db::repo::may_send_as(&conn, principal.id, address).unwrap_or(false)
+        };
+        if !granted {
+            tracing::warn!(
+                principal = %principal.name,
+                %address,
+                "refusing a submission: the address is not granted to this application"
+            );
+            return Err(DataError::Rejected);
+        }
+
+        let gate = runtime.snapshot.gate(domain_of(address));
+        if gate.is_some_and(|g| g.allows_outbound()) {
+            return Ok(());
+        }
+        tracing::warn!(
+            principal = %principal.name,
+            %address,
+            "refusing a submission: the domain is not active or has sending turned off; \
+             see `pigeon domain show` and `pigeon domain outbound`"
+        );
+        // A domain whose DNS stopped passing comes back by itself, so the
+        // client is asked to retry. Sending turned off is a decision.
+        match gate {
+            Some(g) if g.outbound_enabled => Err(DataError::Temporary),
+            _ => Err(DataError::Rejected),
         }
     }
 
@@ -424,99 +461,189 @@ impl SubmissionSink {
     }
 }
 
-/// The address in the `From:` header, if there is exactly one.
-///
-/// `None` when the header is absent or carries several addresses: absent is a
-/// malformed message that the receiving side will judge, and several is a form
-/// this project does not authorise at all — a grant names one identity, and
-/// there is no rule that says which of two `From:` addresses it would be
-/// checked against.
-fn header_from(body: &[u8]) -> Option<String> {
-    // Header block only: a line in the body that looks like a header is body.
-    let text = String::from_utf8_lossy(body);
-    let head = text.split("\r\n\r\n").next().unwrap_or(&text);
+fn domain_of(address: &str) -> &str {
+    address.rsplit_once('@').map_or("", |(_, domain)| domain)
+}
 
-    let mut value: Option<String> = None;
-    let mut lines = head.lines().peekable();
-    while let Some(line) = lines.next() {
-        let Some(rest) = line
-            .strip_prefix("From:")
-            .or_else(|| line.strip_prefix("from:"))
-        else {
-            continue;
+/// Who a message says wrote it.
+#[derive(Debug, PartialEq, Eq)]
+struct Authors {
+    from: String,
+    /// Shown by some clients as "sent on behalf of", so it is a claim too.
+    sender: Option<String>,
+}
+
+impl Authors {
+    /// Read them, or say why they cannot be checked.
+    ///
+    /// Anything unclear is an error. The alternative is skipping the check for
+    /// exactly the messages somebody took the trouble to make unclear.
+    fn read(message: &[u8]) -> Result<Self, &'static str> {
+        let mut from = header_values(message, "From");
+        let mut sender = header_values(message, "Sender");
+        // Receivers disagree about which of two counts.
+        if from.len() > 1 || sender.len() > 1 {
+            return Err("the message repeats its From: or Sender: header");
+        }
+        let from = from.pop().ok_or("the message has no From: header")?;
+        let single = |value: &str| {
+            single_mailbox(value).ok_or("a From: or Sender: header does not hold one plain address")
         };
-        // Folded continuations belong to this header.
-        let mut folded = rest.trim().to_string();
-        while lines
-            .peek()
-            .is_some_and(|l| l.starts_with(' ') || l.starts_with('\t'))
-        {
-            folded.push(' ');
-            folded.push_str(lines.next().unwrap_or("").trim());
-        }
-        if value.is_some() {
-            // Two `From:` headers: receivers disagree about which one counts,
-            // so neither is authorised.
-            return None;
-        }
-        value = Some(folded);
+        Ok(Self {
+            from: single(&from)?,
+            sender: sender.pop().as_deref().map(single).transpose()?,
+        })
     }
+}
 
-    let value = value?;
-    if value.contains(',') {
-        // A group or a list. No single identity to check a grant against.
+/// Every value of a header, unfolded, in the header block only.
+///
+/// Names match without regard to case, and a space before the colon is ignored:
+/// both are forms a receiver accepts.
+fn header_values(message: &[u8], name: &str) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    let mut in_wanted = false;
+    for line in message.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if line[0] == b' ' || line[0] == b'\t' {
+            if let Some(value) = values.last_mut().filter(|_| in_wanted) {
+                value.push_str(&String::from_utf8_lossy(line));
+            }
+            continue;
+        }
+        let colon = line.iter().position(|b| *b == b':').unwrap_or(line.len());
+        in_wanted = line[..colon]
+            .trim_ascii_end()
+            .eq_ignore_ascii_case(name.as_bytes());
+        if in_wanted {
+            let value = line.get(colon + 1..).unwrap_or_default();
+            values.push(String::from_utf8_lossy(value).into_owned());
+        }
+    }
+    values
+}
+
+/// The address in `alice@example.com` or `Alice <alice@example.com>`.
+///
+/// `None` for a list, a group, and anything where two readers could pick
+/// different addresses. Text in quotes and in parentheses is a display name or
+/// a comment and names nobody, so an address inside it does not count.
+fn single_mailbox(value: &str) -> Option<String> {
+    let mut plain = String::with_capacity(value.len());
+    let (mut quoted, mut comment_depth) = (false, 0usize);
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted || comment_depth > 0 => {
+                chars.next();
+            }
+            '"' if comment_depth == 0 => {
+                quoted = !quoted;
+                // Left behind so that `"a"b@example.com` is not read as an
+                // address with its quoted half missing.
+                plain.push('"');
+            }
+            _ if quoted => {}
+            '(' => comment_depth += 1,
+            ')' => comment_depth = comment_depth.checked_sub(1)?,
+            // A reader that does not know comments would take this address.
+            '<' | '>' | '@' if comment_depth > 0 => return None,
+            _ if comment_depth > 0 => {}
+            _ => plain.push(c),
+        }
+    }
+    if quoted || comment_depth > 0 {
         return None;
     }
 
-    // `Display Name <addr>` or a bare address.
-    let address = match (value.find('<'), value.find('>')) {
-        (Some(open), Some(close)) if close > open => value[open + 1..close].to_string(),
-        _ => value.trim().to_string(),
+    let address = match plain.split_once('<') {
+        Some((display, rest)) => {
+            let (address, after) = rest.split_once('>')?;
+            let stray = |c: char| "<>@,:;".contains(c);
+            if display.contains(stray) || !after.trim().is_empty() {
+                return None;
+            }
+            address.trim()
+        }
+        None => plain.trim(),
     };
-
-    (!address.is_empty() && address.contains('@')).then_some(address)
+    let one_address = !address.contains(|c: char| c.is_whitespace() || "\"<>,:;".contains(c));
+    (one_address && pigeon_types::Address::parse(address).is_ok()).then(|| address.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn from(message: &str) -> Option<String> {
+        Authors::read(message.as_bytes()).ok().map(|a| a.from)
+    }
+
     #[test]
-    fn the_from_header_is_read_the_way_a_receiver_reads_it() {
-        assert_eq!(
-            header_from(b"From: alice@example.com\r\nSubject: hi\r\n\r\nbody"),
-            Some("alice@example.com".into())
-        );
-        assert_eq!(
-            header_from(b"From: Alice <alice@example.com>\r\n\r\nbody"),
-            Some("alice@example.com".into())
-        );
-        // Folded, which real clients do for long display names.
-        assert_eq!(
-            header_from(b"From: A Very Long Name\r\n <alice@example.com>\r\n\r\nbody"),
-            Some("alice@example.com".into())
-        );
+    fn an_ordinary_from_header_names_its_address() {
+        for header in [
+            "From: alice@example.com",
+            "from: <alice@example.com>",
+            "FROM: Alice <alice@example.com>",
+            "From : Alice <alice@example.com>",
+            "From: A Very Long Name\r\n <alice@example.com>",
+            "From: \"Example, Alice\" <alice@example.com>",
+            "From: John Q. Public (Sales) <alice@example.com>",
+            "From: alice@example.com (Alice)",
+            "From: =?utf-8?q?Al=C3=ADce?= <alice@example.com>",
+        ] {
+            assert_eq!(
+                from(&format!("{header}\r\nSubject: hi\r\n\r\nbody")).as_deref(),
+                Some("alice@example.com"),
+                "{header}"
+            );
+        }
+    }
 
-        // A line in the *body* that looks like a header is body.
+    #[test]
+    fn a_from_header_that_could_name_somebody_else_is_not_read() {
+        // Each of these was once waved through because it could not be parsed.
+        for header in [
+            "Subject: no author at all",
+            "From: alice@example.com\r\nFrom: ceo@example.com",
+            "From: alice@example.com\r\nFROM: ceo@example.com",
+            "From: alice@example.com\r\nFrom : ceo@example.com",
+            "From: alice@example.com, ceo@example.com",
+            "From: <alice@example.com> <ceo@example.com>",
+            "From: ceo@example.com <alice@example.com>",
+            "From: staff: ceo@example.com;",
+            "From: John (<ceo@example.com>) <alice@example.com>",
+            "From: \"unterminated <alice@example.com>",
+            "From: \"a\"alice@example.com",
+            "From: ",
+            "From: alice@example.com\r\nSender: a@example.com, b@example.com",
+        ] {
+            assert_eq!(from(&format!("{header}\r\n\r\nbody")), None, "{header}");
+        }
+        // The address in the display name is text; the one that counts is this.
         assert_eq!(
-            header_from(b"Subject: hi\r\n\r\nFrom: ceo@example.com\r\n"),
-            None
+            from("From: \"<alice@example.com>\" <ceo@example.com>\r\n\r\nbody").as_deref(),
+            Some("ceo@example.com")
         );
+        // A line in the body that looks like a header is body.
+        assert_eq!(from("Subject: hi\r\n\r\nFrom: ceo@example.com\r\n"), None);
+    }
 
-        // Two `From:` headers: receivers disagree about which counts, so
-        // neither is authorised.
-        assert_eq!(
-            header_from(b"From: a@example.com\r\nFrom: b@example.com\r\n\r\nbody"),
-            None
-        );
+    #[test]
+    fn a_sender_header_is_a_claim_too() {
+        let read =
+            Authors::read(b"From: alice@example.com\r\nSender: CEO <ceo@example.com>\r\n\r\nbody");
+        assert_eq!(read.unwrap().sender.as_deref(), Some("ceo@example.com"));
+    }
 
-        // A group or list has no single identity to check a grant against.
-        assert_eq!(
-            header_from(b"From: a@example.com, b@example.com\r\n\r\nbody"),
-            None
-        );
-
-        assert_eq!(header_from(b"Subject: hi\r\n\r\nbody"), None);
+    #[test]
+    fn a_message_to_many_people_is_charged_for_each() {
+        let limits = Limits::new(3600, 5);
+        assert!(limits.allow(1, 100), "the first message was refused");
+        assert!(!limits.allow(1, 1), "a hundred recipients cost one token");
     }
 
     #[test]
@@ -527,13 +654,13 @@ mod tests {
         let limits = Limits::new(3600, 5);
 
         for _ in 0..5 {
-            assert!(limits.allow(1), "the burst was refused");
+            assert!(limits.allow(1, 1), "the burst was refused");
         }
-        assert!(!limits.allow(1), "the bucket did not run out");
+        assert!(!limits.allow(1, 1), "the bucket did not run out");
 
         // Another principal has its own bucket: the credential is the thing
         // that gets compromised, so the limit is per credential.
-        assert!(limits.allow(2));
+        assert!(limits.allow(2, 1));
     }
 
     #[test]
@@ -542,7 +669,7 @@ mod tests {
         // refusing everything is a mail server that defaults to not working.
         let limits = Limits::new(0, 0);
         for _ in 0..1000 {
-            assert!(limits.allow(1));
+            assert!(limits.allow(1, 1));
         }
     }
 }

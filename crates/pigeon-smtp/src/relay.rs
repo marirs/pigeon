@@ -36,6 +36,11 @@ pub struct Smarthost {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// How its `STARTTLS` is negotiated: [`crate::tls::verified`] whenever
+    /// there is a login. A mail exchanger is found by asking DNS and has no
+    /// name worth checking; this one was named by the operator, and it is
+    /// about to be handed a password.
+    pub tls: Arc<rustls::ClientConfig>,
 }
 
 /// Where forwarded mail is sent, and who we claim to be when sending it.
@@ -257,7 +262,7 @@ pub async fn forward_via<R: MxLookup>(
             &outgoing,
             &parts,
             Some(crate::client::Tls {
-                config: Arc::clone(&f.tls),
+                config: Arc::clone(&smarthost.tls),
                 server_name: smarthost.host.as_str(),
             }),
             login,

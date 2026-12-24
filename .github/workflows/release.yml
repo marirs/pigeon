@@ -1,10 +1,4 @@
-# Release artefacts, built from a tag.
-#
-# Two things make a release trustworthy: the binaries were built from the tag
-# they claim, and a person can check they have not been altered since. This
-# workflow does the first by building in CI from the tag itself, and the second
-# with checksums plus a signature — and prints exactly how to verify both,
-# because a signature nobody knows how to check is decoration.
+# Release files, built from a tag and left as a draft for a person to publish.
 name: release
 
 on:
@@ -13,10 +7,49 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # First and alone, so that a wrong tag costs seconds.
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag, the crates and the changelog agree
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          crates="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          if [ "$version" != "$crates" ]; then
+            echo "::error::the tag says $version and Cargo.toml says $crates"
+            exit 1
+          fi
+          scripts/release-notes.sh "$version" > /dev/null
+
+      # Every release is signed. Found here, a missing key costs seconds and not
+      # a finished build. docs/RELEASING.md says how to make one.
+      - name: The signing key is in place
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MINISIGN_KEY" ]; then
+            echo "::error::the MINISIGN_KEY secret is not set"
+            exit 1
+          fi
+          if [ ! -f packaging/minisign.pub ]; then
+            echo "::error::packaging/minisign.pub is missing"
+            exit 1
+          fi
+          # Ed25519 public keys start with RW. The runner's minisign, and the
+          # one most people have, cannot read the newer SLH-DSA kind.
+          if ! grep -q '^RW' packaging/minisign.pub; then
+            echo "::error::packaging/minisign.pub is not an Ed25519 key"
+            exit 1
+          fi
+
   build:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -29,84 +62,107 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
-      # `--locked`, so the release is built from the dependency versions the
-      # repository committed to rather than whatever resolved today.
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin pigeond --bin pigeon
-
-      # The gates run on every push, but a release is the one artefact people
-      # take on trust, so they run again here against the tagged tree.
+      # A release is the one build people take on trust, so the tests run again
+      # against the tagged tree.
       - name: Test
         run: cargo test --workspace --locked
+
+      # A binary needs at least the glibc it was linked with. Debian 11 has 2.31,
+      # so these run there and on everything newer; built on the runner itself
+      # they would need Ubuntu 24.04.
+      #
+      # RUSTUP_TOOLCHAIN, because rust-toolchain.toml asks for stable and rustup
+      # would download it in place of the compiler in the image.
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_TARGET_DIR=/src/target/portable \
+            rust:1.89.0-bullseye \
+            cargo build --release --locked --bin pigeond --bin pigeon
+
+      - name: Check what the binaries need
+        run: |
+          set -euo pipefail
+          for binary in pigeond pigeon; do
+            needs="$(objdump -T "target/portable/release/$binary" \
+              | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
+            echo "$binary needs $needs"
+            newest="$(printf '%s\n' "$needs" GLIBC_2.31 | sort -V | tail -n 1)"
+            if [ "$newest" != GLIBC_2.31 ]; then
+              echo "::error::$binary needs $needs, and docs/VERSIONING.md promises 2.31"
+              exit 1
+            fi
+          done
+          # Run them, and check that they say what the tag says.
+          version="${GITHUB_REF_NAME#v}"
+          [ "$(target/portable/release/pigeon --version)" = "pigeon $version" ]
+          [ "$(target/portable/release/pigeond --version)" = "pigeond $version" ]
 
       - name: Package
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          name="pigeon-${version}-${{ matrix.target }}"
-          mkdir -p "dist/${name}"
-          cp target/${{ matrix.target }}/release/pigeond "dist/${name}/"
-          cp target/${{ matrix.target }}/release/pigeon  "dist/${name}/"
-          cp README.md LICENSE* "dist/${name}/" 2>/dev/null || true
-          cp -r docs "dist/${name}/docs"
-          cp -r packaging "dist/${name}/packaging"
-          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
-          # Checksums are generated beside the artefact and signed as a set:
-          # signing each file separately means a verifier who checks one has
-          # checked one.
-          ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )
+          name="pigeon-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp target/portable/release/pigeond target/portable/release/pigeon \
+             README.md CHANGELOG.md LICENSE "dist/$name/"
+          cp -r docs packaging "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
-          path: dist/*.tar.gz*
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      # Both for the build attestation.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - name: One checksum file for the whole release
-        run: |
-          set -euo pipefail
-          cd dist
-          rm -f ./*.sha256
-          sha256sum ./*.tar.gz > SHA256SUMS
-          cat SHA256SUMS
 
-      # minisign rather than GPG: one key, one line to verify, and a public key
-      # short enough to put in the README where somebody will actually see it.
-      # A signature whose key is only discoverable from a keyserver is a
-      # signature nobody checks.
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz | tee SHA256SUMS
+
+      - name: Attest where the files were built
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*.tar.gz
+
+      # The key has no password (`minisign -G -E -W`), because nobody is there to
+      # type one. Checking against the public half in the repository catches a
+      # secret and a public key that are not a pair.
       - name: Sign the checksums
-        if: ${{ env.MINISIGN_KEY != '' }}
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y minisign
-          printf '%s\n' "$MINISIGN_KEY" > /tmp/minisign.key
-          minisign -S -s /tmp/minisign.key -m dist/SHA256SUMS \
-                   -c "pigeon ${GITHUB_REF_NAME}"
-          shred -u /tmp/minisign.key
+          key="$(mktemp)"
+          trap 'shred -u "$key"' EXIT
+          printf '%s\n' "$MINISIGN_KEY" > "$key"
+          minisign -S -s "$key" -m dist/SHA256SUMS -t "pigeon $GITHUB_REF_NAME"
+          cp packaging/minisign.pub dist/
+          minisign -V -p dist/minisign.pub -m dist/SHA256SUMS
+
+      - name: Write the release text
+        run: scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
 
       - name: Release
         uses: softprops/action-gh-release@v3
         with:
-          files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
-            dist/SHA256SUMS.minisig
-          fail_on_unmatched_files: false
-          body: "## Verifying this release\n\n```sh\n# the archive matches the published checksum\nsha256sum -c SHA256SUMS --ignore-missing\n\n# the checksums were signed by this project's\
-            \ key\nminisign -Vm SHA256SUMS -P <the public key from README.md>\n```\n\nChecking only the checksum proves the file was not corrupted in\ntransit. Checking the signature proves\
-            \ it is the file this project\npublished. They are different questions and both are worth asking.\n\n## Status of this release\n\nImplementation complete. Unless the release notes\
-            \ above link\nacceptance evidence, this build has **not** been validated against\nreal providers \u2014 no confirmation that Gmail, Outlook, Yahoo,\nFastmail or Proton authenticate\
-            \ its DKIM and ARC, place it in an\ninbox, or that a real bounce returns through SRS. The test suite\ndoes not answer those questions. See `docs/ACCEPTANCE.md`.\n\nSee `docs/VERSIONING.md`\
-            \ for what this version number promises, and\n`docs/DEPLOY.md` to install.\n"
+          draft: true
+          files: dist/*
+          fail_on_unmatched_files: true
+          body_path: notes.md

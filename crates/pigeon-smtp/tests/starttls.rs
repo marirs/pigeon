@@ -527,3 +527,72 @@ async fn a_peer_that_offers_nothing_is_still_delivered_to() {
         "STARTTLS was attempted against a peer that never offered it"
     );
 }
+
+/// A smarthost is sent a password, so it has to prove it is the one named.
+#[tokio::test]
+async fn a_password_goes_only_to_the_smarthost_that_was_named() {
+    let material = Material::new("smarthost");
+    let envelope = pigeon_smtp::Envelope {
+        sender: "a@sender.test".into(),
+        recipients: vec!["hello@example.net".into()],
+    };
+    let mut trusted = rustls::RootCertStore::empty();
+    trusted.add(material.der.clone().into()).unwrap();
+    let mut others = rustls::RootCertStore::empty();
+    others
+        .add(Material::new("other-ca").der.clone().into())
+        .unwrap();
+
+    for (roots, name, why) in [
+        (&others, "mx.test", "a certificate nobody vouches for"),
+        (&trusted, "smtp.test", "a certificate for another name"),
+    ] {
+        let addr = start(Recorder::default(), material.server_config()).await;
+        let error = pigeon_smtp::client::deliver_with_login(
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+            "client.test",
+            &envelope,
+            &[b"Subject: hi\r\n\r\nbody\r\n".as_slice()],
+            Some(pigeon_smtp::client::Tls {
+                config: pigeon_smtp::tls::verified_against(roots.clone()),
+                server_name: name,
+            }),
+            Some(pigeon_smtp::client::Login {
+                username: "user",
+                password: "secret",
+            }),
+        )
+        .await
+        .expect_err(why);
+        assert!(!error.is_permanent(), "{why} bounced the message: {error}");
+        assert!(error.to_string().contains("handshake"), "{why}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_never_starts_its_handshake_is_hung_up_on() {
+    let material = Material::new("silent");
+    let addr = start(
+        Recorder::default(),
+        ServerConfig {
+            command_timeout: std::time::Duration::from_millis(300),
+            ..material.server_config()
+        },
+    )
+    .await;
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"EHLO client.test\r\nSTARTTLS\r\n")
+        .await
+        .unwrap();
+    let mut heard = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut heard),
+    )
+    .await
+    .expect("a silent client kept its connection")
+    .unwrap();
+    assert!(String::from_utf8_lossy(&heard).contains("220 "));
+}

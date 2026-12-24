@@ -4,7 +4,7 @@
 # with a toolchain inside it is a mail server that can build whatever an
 # attacker uploads.
 
-FROM rust:1.88-bookworm AS build
+FROM rust:1.89-bookworm AS build
 WORKDIR /src
 
 # Dependencies first, so a change to the source does not rebuild the world.
@@ -13,9 +13,8 @@ COPY crates crates
 RUN cargo build --release --locked --bin pigeond --bin pigeon
 
 FROM debian:bookworm-slim
-# ca-certificates for outbound STARTTLS trust roots — Pigeon does not verify MX
-# certificates (see pigeon-smtp/src/tls.rs) but the submission path in
-# Milestone 7 will.
+# ca-certificates because a smarthost's certificate is verified before Pigeon
+# logs in to it.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -25,6 +24,11 @@ RUN apt-get update \
 RUN useradd --system --home /var/lib/pigeon --create-home pigeon
 COPY --from=build /src/target/release/pigeond /usr/local/bin/pigeond
 COPY --from=build /src/target/release/pigeon /usr/local/bin/pigeon
+
+# Created here so that a new volume starts with them, and with the modes startup
+# insists on.
+RUN install -d -m0700 -o pigeon -g pigeon \
+      /var/lib/pigeon /var/lib/pigeon/keys /var/lib/pigeon/secrets /var/lib/pigeon/spool
 
 USER pigeon
 WORKDIR /var/lib/pigeon

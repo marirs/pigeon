@@ -54,8 +54,8 @@ pub struct HealthConfig<R: MxLookup> {
     /// which is the default: an operator who has not configured a recipient has
     /// not asked to be mailed.
     pub alerts: Option<AlertDelivery<R>>,
-    /// The inbound certificate to watch, if one is configured.
-    pub certificate: Option<Certificate>,
+    /// The certificates to watch, one for each listener that has one.
+    pub certificates: Vec<Certificate>,
 }
 
 /// The certificate this host serves, and where it came from.
@@ -83,12 +83,32 @@ pub struct AlertDelivery<R: MxLookup> {
     pub forwarding: crate::Forwarding<R>,
 }
 
+/// What is remembered between cycles, so that one fault is one message.
+#[derive(Default)]
+struct HostTracker {
+    domains: Tracker,
+    certificate_warned_at: Option<Instant>,
+}
+
+impl HostTracker {
+    fn certificate_warning_is_due(&mut self, now: Instant) -> bool {
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let due = self
+            .certificate_warned_at
+            .is_none_or(|at| now.duration_since(at) >= day);
+        if due {
+            self.certificate_warned_at = Some(now);
+        }
+        due
+    }
+}
+
 impl Health {
     pub fn start<R: MxLookup + 'static>(config: HealthConfig<R>) -> Self {
         let (stop, mut stopped) = watch::channel(false);
 
         let handle = tokio::spawn(async move {
-            let mut tracker = Tracker::new();
+            let mut tracker = HostTracker::default();
 
             loop {
                 if *stopped.borrow_and_update() {
@@ -125,7 +145,22 @@ impl Health {
 }
 
 /// One pass over every domain.
-async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
+async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut HostTracker) {
+    // First, and whatever the domains turn out to be: a renewal is a file that
+    // changed underneath a running process, and loading once at startup means
+    // serving an expired certificate until somebody restarts the daemon.
+    //
+    // Reloaded in every cycle, warned about once a day.
+    let expiring: Vec<Alert> = config
+        .certificates
+        .iter()
+        .filter_map(check_certificate)
+        .collect();
+    let certificate_alert = expiring
+        .into_iter()
+        .next()
+        .filter(|_| tracker.certificate_warning_is_due(Instant::now()));
+
     let Ok(conn) = pigeon_db::open(&config.db) else {
         tracing::error!("the health worker cannot open the database");
         return;
@@ -143,13 +178,6 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
     let mut reports = Vec::with_capacity(domains.len());
 
     for domain in &domains {
-        // Only domains that have been onboarded. One still in `new` or
-        // `pending_dns` is being set up by an operator who is watching, and
-        // gating it would be reporting a fault they already know about.
-        if domain.status != "active" && domain.status != "error" {
-            continue;
-        }
-
         let expected = Expected {
             hostname: config.hostname.clone(),
             addresses: config.addresses.clone(),
@@ -170,11 +198,20 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
 
         let report =
             pigeon_dns::validate::check(config.resolver.as_ref(), &domain.name, &expected).await;
+
+        // A domain still being set up is put live when its records are ready,
+        // and is otherwise left out of the results: an alert that it does not
+        // pass yet would report a fault its operator already knows about.
+        if domain.status != "active" && domain.status != "error" {
+            activate_when_ready(&conn, &report);
+            continue;
+        }
+
         results.push((domain.name.clone(), report.passes()));
         reports.push(report);
     }
 
-    if results.is_empty() {
+    if results.is_empty() && certificate_alert.is_none() {
         return;
     }
 
@@ -193,12 +230,9 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
         }
     }
 
-    // The certificate is checked in the same cycle: a renewal is a file that
-    // changed underneath a running process, and loading once at startup means
-    // serving an expired certificate until somebody restarts the daemon.
-    let certificate_alert = check_certificate(config);
-
-    let decision = tracker.cycle(&results, &config.policy, Instant::now());
+    let decision = tracker
+        .domains
+        .cycle(&results, &config.policy, Instant::now());
 
     for (domain, why) in &decision.suppressed {
         tracing::debug!(%domain, ?why, "alert suppressed");
@@ -222,15 +256,33 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
     }
 }
 
+/// Put a newly added domain live once its DNS is confirmed to point here.
+///
+/// Returns whether the domain went live.
+fn activate_when_ready(conn: &rusqlite::Connection, report: &Report) -> bool {
+    if !report.may_go_live() {
+        return false;
+    }
+    match pigeon_db::repo::activate_domain(conn, &report.domain) {
+        Ok(true) => {
+            tracing::info!(domain = %report.domain, "domain is live; accepting mail");
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::error!(domain = %report.domain, error = %e, "cannot put a domain live");
+            false
+        }
+    }
+}
+
 /// Reload a renewed certificate, and say when one is about to expire.
 ///
 /// Reloading is unconditional and cheap: a certificate that parses replaces the
 /// live one, and a certificate that does not is left alone with a loud message.
 /// The alternative — refusing to serve TLS because a renewal wrote a bad file —
 /// would turn a broken timer into an outage rather than a warning.
-fn check_certificate<R: MxLookup>(config: &HealthConfig<R>) -> Option<Alert> {
-    let cert = config.certificate.as_ref()?;
-
+fn check_certificate(cert: &Certificate) -> Option<Alert> {
     match pigeon_smtp::tls::load(&cert.certificate, &cert.private_key) {
         Ok(loaded) => cert.serving.replace(loaded),
         Err(e) => {
@@ -354,7 +406,7 @@ mod tests {
                 detail: "example.com publishes no MX record".into(),
                 fix: Some("example.com. IN MX 10 mx.pigeon.test.".into()),
             }],
-            unknown: Vec::new(),
+            ..Report::default()
         };
 
         let body = render(
@@ -372,6 +424,39 @@ mod tests {
         );
         // Marked so mailing lists and vacation responders leave it alone.
         assert!(body.contains("Auto-Submitted: auto-generated"));
+    }
+
+    #[test]
+    fn a_new_domain_goes_live_only_on_a_confirmed_mail_exchange() {
+        let dir = crate::tests::TempDir::new("health-activate");
+        let path = dir.path().join("pigeon.db");
+        let mut conn = pigeon_db::open(&path).unwrap();
+        pigeon_db::migrate(&mut conn, &path).unwrap();
+        pigeon_db::repo::add_domain(&conn, "example.com", None).unwrap();
+        let status = |conn: &rusqlite::Connection| {
+            pigeon_db::repo::list_domains(conn).unwrap()[0]
+                .status
+                .clone()
+        };
+
+        // The resolver never answered: no fatal finding, and no evidence.
+        let unanswered = Report {
+            domain: "example.com".into(),
+            unknown: vec!["mx: timed out".into()],
+            ..Report::default()
+        };
+        assert!(unanswered.passes());
+        assert!(!activate_when_ready(&conn, &unanswered));
+        assert_eq!(status(&conn), "new");
+
+        let confirmed = Report {
+            domain: "example.com".into(),
+            mail_exchange_confirmed: true,
+            ..Report::default()
+        };
+        assert!(activate_when_ready(&conn, &confirmed));
+        assert_eq!(status(&conn), "active");
+        assert!(!activate_when_ready(&conn, &confirmed), "went live twice");
     }
 
     #[test]

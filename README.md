@@ -2,629 +2,256 @@
 
 **Self-hosted email forwarding for your domains.**
 
-Pigeon receives mail for the domains you own, resolves aliases and catch-all rules, and forwards messages to the mailboxes you already use. It can also send on behalf of those domains over authenticated SMTP submission.
+Pigeon receives mail for the domains you own and forwards it to the mailboxes you already use. It also sends mail as those domains, over authenticated SMTP submission, for the applications you allow.
 
-It is built around a simple idea:
-
-**one binary, one SQLite database, your server, your DNS.**
-
-No dashboard. No control plane. No hosted dependency. No telemetry.
+It is a daemon, a command-line tool and one SQLite database, on your server and with your DNS. There is no dashboard, no hosted service and no telemetry.
 
 ---
 
-## Why
+## What it does
 
-Running several domains usually means maintaining addresses like:
+Forwarding:
 
-```text
-hello@example.com
-security@example.com
-billing@example.com
-anything@anotherdomain.com
-```
+- Any number of domains, aliases and wildcard aliases on one host, with several destinations per alias
+- A default destination per domain, an optional catch-all, and rules that refuse an address
+- Plus-addressing: `hello+tag@` is routed as `hello@`
+- Return paths rewritten with SRS, so SPF is judged on this server's name and bounces find their way back to the original sender
+- The sender's DKIM signature left intact, and an ARC seal added
+- A queue on disk with retries for five days, and a report to the sender when delivery fails
 
-Hosted forwarding services do this well, and they do it on their infrastructure, under their limits, with your mail passing through their systems. Pigeon does the same job on a machine you control.
+Sending:
 
-Configuration lives in SQLite and is managed entirely through the `pigeon` command. There is no web interface to maintain and no external database to operate.
+- Submission on port 587 with STARTTLS required
+- One credential per application, limited to the addresses you grant it and to an hourly rate
+- DKIM signing with the domain's own key
+- Delivery straight to the recipient's mail server, or through a relay you name
 
----
+Operating:
 
-## Features
+- Everything is managed with the `pigeon` command, with `--json` output for scripts
+- MX, SPF, DKIM, DMARC and reverse DNS checks that print the record to publish
+- An email when a domain stops working and when it recovers
+- Mail that fails its sender's `p=reject` DMARC policy is refused
+- Blocklists, greylisting and an external spam scanner, all off until configured
+- A health check with an exit code, Prometheus metrics, and backup and verify commands
 
-**Inbound forwarding**
-
-- Multiple domains on one host
-- Unlimited aliases
-- Exact, wildcard and reject rules
-- Plus-addressing (`hello+tag@` routes through `hello@`)
-- Multiple destinations per alias
-- Per-domain default destination, inherited by aliases
-- Bulk destination retargeting across domains
-- Catch-all forwarding
-- SRS envelope rewriting
-- DKIM signature preservation
-- ARC sealing
-- Loop detection
-- Delivery queue with retry and bounce handling
-
-**Outbound sending**
-
-- Authenticated submission on port 587
-- Application credentials, not mailbox passwords
-- Per-identity and per-domain send authorisation
-- DKIM signing
-- Direct-to-MX or upstream relay delivery
-- Rate limits and abuse controls
-
-**Operations**
-
-- CLI-only management
-- Headless daemon
-- MX, SPF, DKIM, DMARC, PTR and TLS validation
-- Route inspection without sending mail
-- Email alerts when a domain is gated or recovers
-- Structured logging
-- IPv4 and IPv6
-- systemd-friendly
-
----
-
-## Architecture
-
-```text
-                     Internet
-                        │
-                        ▼
-                ┌───────────────┐
-                │    Pigeon     │
-                │   SMTP/MX     │
-                └───────┬───────┘
-                        │
-                        ▼
-                ┌───────────────┐
-                │ Route Engine  │
-                └───────┬───────┘
-                        │
-          ┌─────────────┼─────────────┐
-          ▼             ▼             ▼
-       Reject       Aliases       Catch-all
-                        │             │
-                        └──────┬──────┘
-                               ▼
-                     SRS · DKIM · ARC
-                               │
-                               ▼
-                       Mail Forwarding
-                               │
-                               ▼
-                    your existing mailbox
-```
-
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
-
----
-
-## Philosophy
-
-Pigeon is intentionally small. It is not trying to become a mail platform.
-
-It does not provide mailboxes, IMAP, POP3, webmail, user accounts, billing, teams, marketing email, newsletters, or analytics.
-
-It does one job:
-
-> Receive mail for a domain and forward it reliably. Send mail for a domain when explicitly authorised.
-
----
-
-## Getting started
-
-> **Not yet implemented.** Everything in this section describes the intended
-> interface, not what a build does today. The `pigeon` command currently prints
-> `not yet implemented` and exits; the CLI, SQLite control plane and DNS
-> validation arrive in Milestones 1 and 5. What runs today is `pigeond`, which
-> takes its entire configuration from environment variables. See
-> [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is actually built.
-
-Every level of the CLI documents itself, and a bare noun prints its help rather than an error:
-
-```bash
-pigeon                    # overview
-pigeon domain             # everything you can do to a domain
-pigeon domain add --help  # one command, in detail
-```
-
-A working setup is three commands:
-
-```bash
-pigeon domain add example.com --to me@example.net
-pigeon alias add example.com hello,hi,support
-pigeon domain check example.com
-```
-
-Commands read `pigeon <noun> <verb> [target]`, and the verbs repeat — `list`, `add`, `remove`, `show`, `check`, `test` — so learning one noun teaches the rest. Full reference in [`docs/CLI.md`](docs/CLI.md).
-
-### Add a domain
-
-```bash
-pigeon domain add example.com --to me@example.net
-```
-
-```text
-Adding example.com...
-
-✓ Domain created
-✓ DKIM key generated
-
-Required DNS configuration:
-
-MX
-  @       10 mx1.yourserver.net
-
-TXT
-  @       v=spf1 mx -all
-
-TXT
-  pigeon._domainkey
-          v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFA...
-
-TXT
-  _dmarc  v=DMARC1; p=none; rua=mailto:dmarc@example.com
-
-Domain status: PENDING_DNS
-
-Run:
-
-  pigeon domain check example.com
-```
-
-`mx1.yourserver.net` is the hostname of *your* Pigeon host. One server can carry mail for as many domains as you like — each domain simply points its MX at it.
-
-### Publish the records, then validate
-
-```bash
-pigeon domain check example.com
-```
-
-```text
-example.com
-
-✓ MX
-✓ SPF
-✓ DKIM
-✓ DMARC
-✓ TLS
-
-Domain ACTIVE.
-```
-
-When something is wrong, Pigeon tells you exactly what to change:
-
-```text
-example.com
-
-✗ MX
-
-Current:
-  mx.old-provider.net
-
-Expected:
-  mx1.yourserver.net
-
-Required:
-
-  Type: MX
-  Name: @
-  Priority: 10
-  Value: mx1.yourserver.net
-
-Domain NOT READY.
-```
-
-A domain only becomes `ACTIVE` once every required check passes. There is no manual override.
-
-### Run it
-
-```bash
-pigeon run
-```
-
-Or under systemd:
-
-```bash
-systemctl enable --now pigeond
-pigeon status
-```
-
----
-
-## Aliases
-
-A domain has one default destination, so the address you forward to is typed once rather than once per alias:
-
-```bash
-pigeon domain forward example.com me@example.net
-pigeon alias add example.com hello
-```
-
-Several at a time:
-
-```bash
-pigeon alias add example.com hello,hi,support
-```
-
-```text
-Added to example.com:
-
-  hello@example.com    → me@example.net
-  hi@example.com       → me@example.net
-  support@example.com  → me@example.net
-
-3 aliases using the domain default.
-```
-
-Override the destination where it differs, or fan one alias out:
-
-```bash
-pigeon alias add example.com billing --to finance@example.net
-pigeon alias add example.com security --to a@example.net,b@example.net
-```
-
-Wildcards, for patterned addresses:
-
-```bash
-pigeon alias add example.com 'shop-*'
-```
-
-Reject rules, for addresses that should never be accepted:
-
-```bash
-pigeon alias add example.com postmaster-old --reject
-```
-
-Removal:
-
-```bash
-pigeon alias remove example.com hello
-pigeon alias remove example.com hello,hi,support
-pigeon alias remove example.com --all
-```
-
-### Plus-addressing
-
-Enabled per domain and on by default. `hello+github@example.com` matches the `hello` alias, and the tag is preserved in the forwarded message so your destination mailbox can still filter on it.
-
----
-
-## Catch-all
-
-```bash
-pigeon catchall add example.com
-pigeon catchall add example.com --to me@example.net
-pigeon catchall remove example.com
-```
-
-With catch-all on, any address that no alias claims is forwarded to the configured destination. Explicit aliases always win.
-
-Catch-all is never enabled implicitly. A missing destination is an error, not a silent enable.
-
-Catch-all and aliases work together rather than replacing each other — catch-all takes the long tail, while aliases route the addresses that go somewhere else, split between people, or get refused. If every alias on a domain points where the catch-all already points, Pigeon tells you they are redundant instead of leaving you to find out.
-
-One thing to weigh: with catch-all on, every address on the domain is accepted at `RCPT TO`. Recipient rejection no longer applies, so dictionary attacks get `250` rather than `550` and spam volume rises. It is the right choice for a domain where every address should work, and a poor default for a domain with six real addresses.
-
----
-
-## Destinations
-
-Aliases are managed per domain. Destinations are the other axis — one mailbox receiving from many aliases across many domains.
-
-```bash
-pigeon destination list
-```
-
-```text
-DESTINATION            ALIASES   DOMAINS   DEFAULT FOR
-me@example.net             187        38            38
-finance@example.net          4         2             -
-old@previous.net            11         3             1
-```
-
-When a mailbox changes, repoint every use of it in one command:
-
-```bash
-pigeon destination replace old@previous.net me@example.net
-```
-
-It covers aliases, catch-all destinations and domain defaults, spans every domain unless `--domain` narrows it, and previews what it will change before doing anything.
-
-`pigeon domain forward` is the same operation from the other side — one address across every domain, versus every alias on one domain — so it previews and confirms identically. Any command that changes more than you named shows you the list first.
-
-## Route testing
-
-Inspect how an address resolves without sending anything:
-
-```bash
-pigeon route inbound hello@example.com
-```
-
-```text
-hello@example.com
-      ↓
-example.com
-      ↓
-alias: hello
-      ↓
-me@example.net
-
-ACCEPT
-```
-
-```bash
-pigeon route inbound unknown@example.com
-```
-
-```text
-REJECT
-
-Reason:
-  alias not found
-  catch-all disabled
-```
-
----
-
-## Outbound sending
-
-Sending is deliberately separate from forwarding. An inbound alias grants no authority to send.
-
-```text
-alias:            billing@example.com → finance@example.net
-sender identity:  hello@example.com
-principal:        macbook-mail
-```
-
-`macbook-mail` can send as `hello@example.com` only if granted that identity. The `billing` alias does not imply it.
-
-```bash
-pigeon domain outbound example.com on
-pigeon sender add example.com hello
-
-pigeon auth create macbook-mail
-pigeon auth allow macbook-mail hello@example.com
-```
-
-```text
-Credential created.
-
-Username: pg_7N...
-Password: ********
-
-The password is shown once. Store it securely.
-```
-
-Point any standard mail client at port 587 with STARTTLS. No Pigeon-specific protocol is required.
-
-See [`docs/OUTBOUND.md`](docs/OUTBOUND.md).
-
----
-
-## Checking everything
-
-```bash
-pigeon domains check
-```
-
-```text
-Checking 42 domains...
-
-40 healthy
-1 warning
-1 failed
-
-FAILED
-
-example.net
-  ✗ MX points to mx.old-provider.net
-
-WARNING
-
-example.org
-  ⚠ DMARC policy is p=none
-
-Configuration check failed.
-```
-
-```bash
-pigeon domains list
-```
-
-```text
-DOMAIN              STATUS      ALIASES    CATCH-ALL   OUTBOUND
-example.com         healthy          6          yes         yes
-example.net         healthy          2           no          no
-anotherdomain.io    warning          4          yes          no
-project.dev         error            1           no          no
-```
-
-Singular commands act on one domain, plural on all of them. Every read command supports `--json`.
-
----
-
-## Storage
-
-```text
-/etc/pigeon/
-    pigeon.toml
-
-/var/lib/pigeon/
-    pigeon.db
-    keys/
-        example.com.key
-        example.net.key
-
-/var/spool/pigeon/
-
-/var/log/pigeon/
-    pigeon.log
-```
-
-SQLite holds domains, aliases, destinations, sender identities, credentials, DNS check state, queue metadata and delivery history. Message bodies never go in the database — they live in the spool, and are deleted once every recipient reaches a terminal state.
-
-Private DKIM keys never leave the server. **They are the one piece of state you cannot regenerate**: lose them and every domain needs a new key published in DNS by hand. Back up `/var/lib/pigeon/` accordingly.
+Pigeon has no mailboxes, IMAP, webmail or user accounts, and does not filter spam itself.
 
 ---
 
 ## Requirements
 
-- A Linux server with a public IP
-- TCP port 25 reachable inbound *and* permitted outbound
-- Control over your DNS
-- A hostname with matching forward and reverse DNS
-- A TLS certificate
-- A destination mailbox
+- A Linux server, x86-64 or arm64, with a static public address
+- TCP port 25 open in both directions. Many cloud providers block outbound port 25 until you ask
+- Reverse DNS for the address, pointing at the server's hostname
+- Control of the DNS for your domains
+- A mailbox somewhere else to forward to
 
-Two things worth checking before you commit to a host. Many cloud providers block outbound port 25 by default, which rules out direct delivery. And a recycled IP may already be on a blocklist — check before building on it.
-
----
-
-## Startup and domain gating
-
-Pigeon validates its environment before accepting mail, and treats two kinds of failure differently.
-
-**Local failures abort startup.** An unreadable database, a failed migration, an unwritable spool, invalid TLS configuration, a missing DKIM key for a signing domain, or a listener that will not bind. These are unambiguous misconfiguration.
-
-**DNS failures gate a single domain.** A domain whose records regress moves to `ERROR` and stops accepting its own mail. The daemon still starts, and every other domain keeps working.
-
-```text
-Pigeon startup check
-
-SYSTEM
-  ✓ Database
-  ✓ TLS certificate
-  ✓ SMTP listener
-  ✓ Hostname
-  ✓ Reverse DNS
-
-DOMAINS
-  ✓ example.com
-  ✓ example.net
-  ✗ project.dev — MX record is incorrect
-
-Started. 2 domains active, 1 gated.
-```
-
-This is deliberate: a resolver hiccup should never become a total mail outage across every domain on the host. Strictness belongs on the domain lifecycle, where nothing reaches `ACTIVE` without passing every check.
-
-When a domain is gated while Pigeon is running, the operator is emailed — with what broke, what to publish, and the fact that mail is currently being refused. A recovery notice follows when it passes again.
-
-```bash
-pigeon domain notify example.com ops@example.net
-pigeon alerts test
-```
-
-Alerts are sent from a dedicated identity on a domain you keep healthy, never from the failing domain itself — an alert about a broken DKIM record cannot be sent from the domain with the broken DKIM record. Test the path explicitly: when alerting breaks, the symptom is silence, which looks exactly like everything working.
-
-See [`docs/ALERTING.md`](docs/ALERTING.md).
+A recycled address may already be on a blocklist. Check it before building on it.
 
 ---
 
-## Building
+## Install
 
-Pigeon is a Rust workspace.
+These steps take a new Debian or Ubuntu server to forwarding mail. Replace `mx.example.com` with the server's name, `example.com` with your domain and `you@your-mailbox.example` with your mailbox.
+
+### 1. Build and install
+
+With [Rust](https://rustup.rs) 1.89 or later:
 
 ```bash
-cargo build --release
+sudo apt-get install -y build-essential ca-certificates git
+git clone https://github.com/marirs/pigeon
+cd pigeon
+cargo build --release --locked
+
+sudo install -m0755 target/release/pigeond target/release/pigeon /usr/local/bin/
+sudo useradd --system --home-dir /var/lib/pigeon --shell /usr/sbin/nologin pigeon
+sudo install -d -m0700 -o pigeon -g pigeon /var/lib/pigeon
+sudo install -d -m0700 -o pigeon -g pigeon /var/lib/pigeon/keys
+sudo install -d -m0700 -o pigeon -g pigeon /var/lib/pigeon/secrets
+sudo install -d -m0700 -o pigeon -g pigeon /var/lib/pigeon/spool
 ```
 
-```text
-crates/
-  pigeon-types      core types, no I/O
-  pigeon-config     bootstrap TOML
-  pigeon-db         SQLite, migrations
-  pigeon-dns        resolution and record validation
-  pigeon-auth       DKIM, SPF, DMARC, ARC, SRS
-  pigeon-route      routing snapshot and precedence
-  pigeon-smtp       receiver state machine and delivery client
-  pigeon-spool      durable spool, queue, retries
-  pigeon-alert      operator notifications
-  pigeon-testkit    test harness
-  pigeond           the daemon
-  pigeon-cli        the `pigeon` command
+### 2. Configure
+
+```bash
+sudo install -d -m0755 /etc/pigeon
+sudo install -m0644 packaging/pigeon.toml /etc/pigeon/pigeon.toml
+sudo nano /etc/pigeon/pigeon.toml
 ```
+
+Set `hostname` to the server's name. The rest works as it is.
+
+Create the key that signs return paths:
+
+```bash
+sudo -u pigeon pigeon srs init
+```
+
+### 3. Start
+
+```bash
+sudo install -m0644 packaging/pigeond.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pigeond
+sudo -u pigeon pigeon health
+```
+
+If it does not start, `journalctl -u pigeond -n 20` says why.
+
+### 4. Add a domain
+
+```bash
+sudo -u pigeon pigeon domain add example.com --to you@your-mailbox.example
+sudo -u pigeon pigeon alias add example.com hello,support
+```
+
+Publish the DKIM record it prints, and these three:
+
+```text
+example.com.         MX    10 mx.example.com.
+example.com.         TXT   "v=spf1 mx ~all"
+_dmarc.example.com.  TXT   "v=DMARC1; p=none"
+```
+
+Then check them:
+
+```bash
+sudo -u pigeon pigeon domain check example.com
+```
+
+It lists what is missing and the record to publish. The domain starts accepting mail once its MX record points at this server: at that check, or by itself within 15 minutes.
+
+### 5. Send yourself a message
+
+From an account elsewhere, write to `hello@example.com`. Then:
+
+```bash
+sudo -u pigeon pigeon queue list
+journalctl -u pigeond -n 50
+```
+
+An empty queue means the message has left.
+
+### Next
+
+[DEPLOY.md](docs/DEPLOY.md) covers certificates, alerts, sending from your own applications, relays and Docker. [ACCEPTANCE.md](docs/ACCEPTANCE.md) is the procedure for proving that Gmail, Outlook and others accept what your server sends.
+
+---
+
+## Using it
+
+Every level of the command has help, and a noun on its own prints it: `pigeon`, `pigeon domain`, `pigeon domain add --help`. The full reference is [CLI.md](docs/CLI.md). The commands below run as the `pigeon` user, as above.
+
+### Aliases
+
+An alias without a destination uses the domain's default, so the address you forward to is typed once:
+
+```bash
+pigeon alias add example.com hello,hi,support
+pigeon alias add example.com billing --to finance@your-mailbox.example
+pigeon alias add example.com security --to a@one.example,b@two.example
+pigeon alias add example.com 'shop-*'
+pigeon alias add example.com old-address --reject
+pigeon alias list example.com
+```
+
+The most specific rule wins: an exact alias, then the wildcard with the most literal characters, then the catch-all. Anything else is refused while the sender is still connected.
+
+### Catch-all
+
+```bash
+pigeon catchall add example.com
+pigeon catchall remove example.com
+```
+
+With a catch-all, every address on the domain is accepted, so spam to guessed addresses is accepted too. It suits a domain where any address should work.
+
+### Moving a mailbox
+
+```bash
+pigeon destination list
+pigeon destination replace old@previous.example you@your-mailbox.example
+```
+
+This changes every alias, catch-all and default that used the old address, on every domain. Add `--dry-run` to try it first.
+
+### Tracing an address
+
+```bash
+pigeon route inbound hello@example.com
+```
+
+It shows the rule that matches and where the mail goes, without sending anything.
+
+### Sending
+
+An alias gives no permission to send. Turn sending on for the domain, create a credential for each application and grant it addresses:
+
+```bash
+pigeon domain outbound example.com on
+pigeon auth add laptop
+pigeon auth allow laptop hello@example.com
+```
+
+`auth add` prints a username and a password, once. Any mail client can use them on port 587 with STARTTLS. The listener is off until it is configured: see [DEPLOY.md](docs/DEPLOY.md#sending-from-your-own-applications).
+
+---
+
+## Backup and upgrade
+
+```bash
+sudo -u pigeon pigeon backup /var/lib/pigeon/backup.db
+```
+
+Copy that file off the server together with `/var/lib/pigeon/keys` and `/var/lib/pigeon/srs.key`, then delete it: the command never overwrites a file. **The DKIM keys are not in the database.** Without them every domain needs a new key and a new DNS record.
+
+To upgrade, build the new version, then:
+
+```bash
+sudo systemctl stop pigeond
+sudo install -m0755 target/release/pigeond target/release/pigeon /usr/local/bin/
+sudo systemctl start pigeond
+```
+
+The daemon copies the database before it migrates it. An older version refuses a newer database, so going back means restoring that copy. See [OPERATIONS.md](docs/OPERATIONS.md) and [RECOVERY.md](docs/RECOVERY.md).
+
+---
+
+## When something is wrong
+
+A problem on the server itself, such as an unreadable key or a port that is taken, stops the daemon at startup with the reason. A problem with one domain's MX record stops only that domain, and the others keep working. A resolver that does not answer stops nothing.
+
+When a domain stops, Pigeon emails you what broke and what to publish, once alerts are configured. Run `pigeon alerts test` after setting them up: a broken alert path is silent, which looks like everything working. See [ALERTING.md](docs/ALERTING.md).
 
 ---
 
 ## Status
 
-Under active development. The CLI and configuration model may change before the first stable release.
+Pigeon is before 1.0. Configuration, commands and JSON output can change between minor versions, and the release notes say so when they do. Database upgrades are supported from the first release on.
 
-Do not use pre-release builds for mail you care about without keeping a fallback MX.
-
-Roadmap: [`docs/ROADMAP.md`](docs/ROADMAP.md).
+The test suite covers the protocol, the queue and the crash paths. There is no recorded run against Gmail, Outlook, Yahoo, Fastmail or Proton. Keep your previous provider as a second MX until you have seen your own mail arrive.
 
 ---
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md)
+- [Deploying](docs/DEPLOY.md), [operating](docs/OPERATIONS.md) and [recovering](docs/RECOVERY.md)
 - [CLI reference](docs/CLI.md)
-- [Outbound sending](docs/OUTBOUND.md)
-- [Alerting](docs/ALERTING.md)
-- [Security model](docs/SECURITY.md)
-- [Roadmap](docs/ROADMAP.md)
+- [Sending](docs/OUTBOUND.md) and [alerting](docs/ALERTING.md)
+- [Security](docs/SECURITY.md) and the [threat model](docs/THREAT-MODEL.md)
+- [Architecture](docs/ARCHITECTURE.md), [running two nodes](docs/CLUSTER.md) and [dependencies](docs/DEPENDENCIES.md)
+- [Versioning](docs/VERSIONING.md), the [changelog](CHANGELOG.md) and the [roadmap](docs/ROADMAP.md)
 
-Design and review records, kept because the reasoning outlives the diffs:
-
-- [Schema and configuration](docs/M1-SCHEMA.md)
-- [Routing snapshot](docs/M1-SNAPSHOT.md)
-- [Bulk import](docs/M1-IMPORT.md)
-- [Live reload](docs/M1-RELOAD.md)
-- [Milestone 0 findings](docs/M0-FINDINGS.md)
-- [Milestone 1 findings](docs/M1-FINDINGS.md)
-- [Message authentication design](docs/M2-DESIGN.md)
-- [Durability design](docs/M3-DESIGN.md)
+The design notes for each milestone are in `docs/M*-*.md`.
 
 ---
 
 ## Contributing
 
-Issues, bug reports, documentation improvements and pull requests are welcome.
-
-Feedback is especially useful if you are running Pigeon in an unusual environment or carrying a large number of domains.
-
-Contributions are accepted under the project licence.
-
----
+Bug reports, documentation fixes and pull requests are welcome, under the project's licence. Report anything that could let somebody read mail, send as somebody else or take over a host by email, as [SECURITY.md](docs/SECURITY.md#reporting-a-vulnerability) describes, and not in a public issue.
 
 ## Licence
 
 Apache License 2.0. See [LICENSE](LICENSE).
-
----
-
-**Pigeon**
-
-*Your domains. Your server. Your mail routing.*
-
-## Documentation
-
-Start here:
-
-- **[DEPLOY.md](docs/DEPLOY.md)** — from nothing to mail arriving.
-- **[ACCEPTANCE.md](docs/ACCEPTANCE.md)** — proving real providers accept it.
-- **[CLI.md](docs/CLI.md)** — every command.
-- **[OPERATIONS.md](docs/OPERATIONS.md)** — the queue, health, backups, metrics.
-- **[RECOVERY.md](docs/RECOVERY.md)** — after something has gone wrong.
-
-Design and policy:
-
-- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the parts fit together.
-- [SECURITY.md](docs/SECURITY.md) and [THREAT-MODEL.md](docs/THREAT-MODEL.md) —
-  what is defended, and what is deliberately not.
-- [VERSIONING.md](docs/VERSIONING.md) — what a version number promises, and the
-  migration policy.
-- [CLUSTER.md](docs/CLUSTER.md) — running a second node.
-- [DEPENDENCIES.md](docs/DEPENDENCIES.md) — every direct dependency and why.
-- [ROADMAP.md](docs/ROADMAP.md) — what is built and what is not.
-
-Milestone design notes — the reasoning behind decisions that are hard to
-reconstruct from the code — are in `docs/M*-*.md`.

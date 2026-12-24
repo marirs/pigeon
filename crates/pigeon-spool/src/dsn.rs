@@ -163,6 +163,9 @@ pub fn enqueue(
     // Where the report goes: the *reversed* return path, so it reaches the
     // original sender rather than arriving back at Pigeon.
     recipient: &str,
+    // Where that address is delivered: itself, unless this host carries its
+    // domain and routes it onward.
+    destinations: &[String],
     now: i64,
 ) -> rusqlite::Result<Enqueued> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -191,16 +194,18 @@ pub fn enqueue(
     )?;
     let recipient_id = tx.last_insert_rowid();
 
-    tx.execute(
-        "INSERT INTO delivery(message_id, destination, next_attempt_at) VALUES(?1, ?2, ?3)",
-        rusqlite::params![dsn_message_id, recipient, now],
-    )?;
-    let delivery_id = tx.last_insert_rowid();
+    for destination in destinations {
+        tx.execute(
+            "INSERT INTO delivery(message_id, destination, next_attempt_at) VALUES(?1, ?2, ?3)",
+            rusqlite::params![dsn_message_id, destination, now],
+        )?;
+        let delivery_id = tx.last_insert_rowid();
 
-    tx.execute(
-        "INSERT INTO recipient_delivery(original_recipient_id, delivery_id) VALUES(?1, ?2)",
-        rusqlite::params![recipient_id, delivery_id],
-    )?;
+        tx.execute(
+            "INSERT INTO recipient_delivery(original_recipient_id, delivery_id) VALUES(?1, ?2)",
+            rusqlite::params![recipient_id, delivery_id],
+        )?;
+    }
 
     // The conditional claim. Each row must still be `owed`: if another
     // generator took any of them, this report describes work that is already
