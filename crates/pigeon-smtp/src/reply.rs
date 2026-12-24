@@ -269,6 +269,13 @@ pub fn temporary_failure() -> Reply {
     Reply::line(451, "Requested action aborted: local error in processing")
 }
 
+pub fn too_busy() -> Reply {
+    Reply::line(
+        452,
+        "4.3.1 Receiving too many large messages, try again later",
+    )
+}
+
 pub fn timeout() -> Reply {
     Reply::line(421, "Timeout waiting for command")
 }

@@ -1448,6 +1448,7 @@ dependencies = [
  "pigeon-types",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "thiserror",
  "tokio",

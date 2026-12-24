@@ -356,6 +356,51 @@ async fn oversized_message_is_refused_without_dropping_the_connection() {
 }
 
 #[tokio::test]
+async fn unfinished_large_messages_share_a_bounded_amount_of_memory() {
+    const MB: usize = 1024 * 1024;
+    let sink = TestSink::new(&["hello@example.net"]);
+    let addr = start_with(
+        sink.clone(),
+        ServerConfig {
+            hostname: "mx.test".into(),
+            body_memory: pigeon_smtp::BodyMemory::new(3 * MB),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let begin = || async {
+        let mut c = Client::connect(addr).await;
+        c.greet().await;
+        c.cmd("MAIL FROM:<a@example.org>\r\n").await;
+        c.cmd("RCPT TO:<hello@example.net>\r\n").await;
+        assert_eq!(c.cmd("DATA\r\n").await, 354);
+        c
+    };
+    let line = format!("{}\r\n", "x".repeat(998));
+    let large = line.repeat(1500);
+
+    // One sender takes most of the pool and does not finish.
+    let mut holder = begin().await;
+    holder.send(large.as_bytes()).await;
+    // Every byte of it is read before the next is judged.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let mut second = begin().await;
+    assert_eq!(second.cmd(&format!("{large}.\r\n")).await, 452);
+    // The connection is still in step, and an ordinary message still fits.
+    second.cmd("MAIL FROM:<a@example.org>\r\n").await;
+    second.cmd("RCPT TO:<hello@example.net>\r\n").await;
+    second.cmd("DATA\r\n").await;
+    assert_eq!(second.cmd("Subject: hi\r\n\r\nsmall\r\n.\r\n").await, 250);
+
+    // Finishing gives the memory back.
+    assert_eq!(holder.cmd(".\r\n").await, 250);
+    let mut third = begin().await;
+    assert_eq!(third.cmd(&format!("{large}.\r\n")).await, 250);
+}
+
+#[tokio::test]
 async fn starttls_is_not_offered_without_tls() {
     let sink = TestSink::new(&[]);
     let addr = start(sink).await;

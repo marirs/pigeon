@@ -437,6 +437,7 @@ impl Session {
             Err(DataError::Rejected) => reply::message_rejected(),
             Err(DataError::TooManyHops) => reply::too_many_hops(),
             Err(DataError::Temporary) => reply::temporary_failure(),
+            Err(DataError::Busy) => reply::too_busy(),
         })
     }
 
@@ -798,6 +799,8 @@ fn declared_size(params: &str) -> Option<usize> {
 pub enum DataError {
     TooLarge,
     Temporary,
+    /// Other large messages are using the memory this one needs.
+    Busy,
     /// The trace header stack suggests the message is going round in circles.
     TooManyHops,
     /// The body cannot be relayed as it stands: it carries an octet that makes

@@ -19,17 +19,12 @@
 //! after this, the body becomes `Bytes` and fanning it out to N destinations
 //! costs N refcount bumps.
 //!
-//! # A limit worth fixing before production
+//! # Bodies are held in memory
 //!
-//! [`DataReader`] currently accumulates into memory. At the default 50 MB
-//! ceiling that is 50 MB per concurrent connection, which is a denial of
-//! service rather than a performance question — a few dozen slow senders can
-//! exhaust the host without sending anything malformed.
-//!
-//! The fix belongs in Milestone 3, where the spool arrives: the reader should
-//! write through to the spool file as bytes arrive rather than buffering, so
-//! peak memory is one chunk regardless of message size. The state machine here
-//! does not change — only where `push` sends its output.
+//! [`DataReader`] accumulates the whole body, because a message is verified and
+//! signed as a whole. What keeps many large ones from exhausting the host is
+//! [`crate::server::BodyMemory`], which every connection draws on; a body it
+//! cannot cover is given up with [`DataReader::shed`].
 
 /// Why a command line could not be framed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +206,8 @@ pub struct DataReader {
     complete: bool,
     /// Set by any NUL anywhere in the body, including past the size limit.
     nul: bool,
+    /// The body was given up to free its memory; bytes are only scanned.
+    shed: bool,
 }
 
 impl DataReader {
@@ -224,6 +221,7 @@ impl DataReader {
             overflow: false,
             complete: false,
             nul: false,
+            shed: false,
         }
     }
 
@@ -306,6 +304,9 @@ impl DataReader {
         if b == 0 {
             self.nul = true;
         }
+        if self.shed {
+            return;
+        }
         // Past the limit the bytes are dropped but scanning continues, so the
         // terminator is still found and the session can be answered properly.
         if self.body.len() < self.max {
@@ -369,6 +370,24 @@ impl DataReader {
     #[inline]
     pub fn is_too_large(&self) -> bool {
         self.overflow
+    }
+
+    /// Memory the body occupies, which is more than its length while it grows.
+    #[inline]
+    pub fn allocated(&self) -> usize {
+        self.body.capacity()
+    }
+
+    /// Free the body and drop what follows, still scanning for the terminator
+    /// so the client can be answered on a connection that stays in step.
+    pub fn shed(&mut self) {
+        self.shed = true;
+        self.body = Vec::new();
+    }
+
+    #[inline]
+    pub fn is_shed(&self) -> bool {
+        self.shed
     }
 
     /// Take ownership of the body.

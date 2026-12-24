@@ -22,6 +22,9 @@ thiserror = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+# The system's trusted roots, for smarthosts. Already in the graph through
+# rustls-platform-verifier.
+rustls-native-certs = { workspace = true }
 
 # Certificate expiry. rustls refuses an expired certificate at handshake time
 # and has no reason to say so in advance, which is exactly what an operator

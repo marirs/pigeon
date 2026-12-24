@@ -105,6 +105,7 @@ tokio-rustls    = { version = "0.26", default-features = false, features = ["tls
 # usual crate for it and is unmaintained (RUSTSEC-2025-0134): the archived
 # repository says its last version is a thin wrapper around this same code.
 rustls-pki-types = "1"
+rustls-native-certs = "0.8"
 
 # Storage
 # `bundled` compiles SQLite from vendored C source with `cc`. That is a C

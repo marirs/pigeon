@@ -294,6 +294,90 @@ pub struct ServerConfig {
     /// advertised `AUTH` and accepted mail anyway would make the credential
     /// decoration.
     pub require_auth: bool,
+    /// Memory for bodies being received. Listeners in one process share it.
+    pub body_memory: BodyMemory,
+}
+
+/// How long a client that asked for TLS has to finish the handshake.
+///
+/// A handshake is a round trip or two. Without a bound of its own, a client
+/// that asks for TLS and falls silent keeps its slot for as long as it likes.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Memory shared by every message body being received.
+///
+/// Without it, the size limit is per connection, and a few dozen senders with
+/// large unfinished messages take all the memory the host has.
+#[derive(Clone, Debug)]
+pub struct BodyMemory(Arc<tokio::sync::Semaphore>);
+
+/// What each body may use without drawing on the shared pool.
+///
+/// It keeps ordinary mail moving while large messages, or somebody pretending
+/// to send them, have the pool to themselves.
+const UNCHARGED_BODY: usize = 256 * 1024;
+/// The unit of the pool: a semaphore counts permits in `u32`, not bytes.
+const BODY_UNIT: usize = 1024;
+
+impl BodyMemory {
+    pub fn new(bytes: usize) -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(bytes / BODY_UNIT)))
+    }
+}
+
+impl Default for BodyMemory {
+    /// Room for two messages of the largest size at once, and for hundreds of
+    /// ordinary ones.
+    fn default() -> Self {
+        Self::new(crate::DEFAULT_MAX_MESSAGE_SIZE * 5 / 2)
+    }
+}
+
+/// One body in progress, and its share of the pool.
+struct IncomingBody {
+    reader: DataReader,
+    memory: BodyMemory,
+    /// Returned to the pool when the message is finished with, however that
+    /// happens.
+    held: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl IncomingBody {
+    fn new(config: &ServerConfig) -> Self {
+        Self {
+            reader: DataReader::new(config.max_message_size),
+            memory: config.body_memory.clone(),
+            held: None,
+        }
+    }
+
+    /// Read a chunk, giving the body up when the pool cannot cover it.
+    fn feed(&mut self, chunk: &[u8]) -> usize {
+        let (used, _) = self.reader.feed(chunk);
+
+        let held = self.held.as_ref().map_or(0, |h| h.num_permits());
+        let needed = self
+            .reader
+            .allocated()
+            .saturating_sub(UNCHARGED_BODY)
+            .div_ceil(BODY_UNIT);
+        if needed > held {
+            // Never waited for: everyone holding part of the pool could be
+            // waiting for more of it, and then nobody finishes.
+            let more = u32::try_from(needed - held)
+                .ok()
+                .and_then(|n| Arc::clone(&self.memory.0).try_acquire_many_owned(n).ok());
+            match (more, self.held.as_mut()) {
+                (Some(more), Some(held)) => held.merge(more),
+                (Some(more), None) => self.held = Some(more),
+                (None, _) => {
+                    self.reader.shed();
+                    self.held = None;
+                }
+            }
+        }
+        used
+    }
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -329,6 +413,7 @@ impl Default for ServerConfig {
             max_session: Duration::from_secs(3600),
             require_auth: false,
             tls: None,
+            body_memory: BodyMemory::default(),
         }
     }
 }
@@ -527,12 +612,13 @@ impl Stream {
     /// A failed handshake ends the connection. It is never retried in
     /// plaintext: the client asked for TLS and was told `220`, so anything it
     /// sends next it believes to be encrypted.
-    async fn upgrade(self, config: Arc<rustls::ServerConfig>) -> io::Result<Self> {
+    async fn upgrade(self, config: Arc<rustls::ServerConfig>, limit: Duration) -> io::Result<Self> {
         match self {
-            Self::Plain(tcp) => match tokio_rustls::TlsAcceptor::from(config).accept(tcp).await {
-                Ok(tls) => Ok(Self::Tls(Box::new(tls))),
-                Err(e) => Err(e),
-            },
+            Self::Plain(tcp) => {
+                let handshake = tokio_rustls::TlsAcceptor::from(config).accept(tcp);
+                let tls = tokio::time::timeout(limit, handshake).await??;
+                Ok(Self::Tls(Box::new(tls)))
+            }
             // The session refuses a second `STARTTLS` with 503, so this cannot
             // be reached from the protocol.
             Self::Tls(_) => Err(io::Error::new(
@@ -621,7 +707,7 @@ async fn handle<S: MessageSink>(
     let mut lines = LineReader::new(MAX_COMMAND_LINE);
     let mut line = Vec::with_capacity(MAX_COMMAND_LINE);
     let mut chunk = vec![0u8; 8 * 1024];
-    let mut data: Option<DataReader> = None;
+    let mut data: Option<IncomingBody> = None;
     // Pinned at `MAIL FROM`, taken at delivery, dropped by `RSET` and by the
     // end of every transaction. `None` outside one.
     let mut transaction: Option<S::Transaction> = None;
@@ -678,15 +764,14 @@ async fn handle<S: MessageSink>(
         if data.is_some() {
             // Scoped so the mutable borrow ends before `data.take()`.
             let (used, complete) = {
-                let reader = data.as_mut().expect("checked above");
-                let (used, _) = reader.feed(input);
-                (used, reader.is_complete())
+                let body = data.as_mut().expect("checked above");
+                (body.feed(input), body.reader.is_complete())
             };
             if !complete {
                 continue;
             }
             input = &input[used..];
-            let reader = data.take().expect("checked above");
+            let body = data.take().expect("checked above");
             if let Flow::Stop = finish_data(
                 transaction.take(),
                 &mut stream,
@@ -694,7 +779,7 @@ async fn handle<S: MessageSink>(
                 &sink,
                 &config,
                 peer,
-                reader,
+                body,
             )
             .await?
             {
@@ -752,7 +837,8 @@ async fn handle<S: MessageSink>(
                             data = None;
                             transaction = None;
 
-                            stream = match stream.upgrade(tls).await {
+                            let limit = HANDSHAKE_TIMEOUT.min(config.command_timeout);
+                            stream = match stream.upgrade(tls, limit).await {
                                 Ok(s) => s,
                                 Err(e) => {
                                     // No plaintext fallback. The client was
@@ -775,11 +861,11 @@ async fn handle<S: MessageSink>(
                             // A pipelining client may have sent body bytes in
                             // the same packet as DATA; they are buffered here,
                             // not on the socket.
-                            let mut reader = DataReader::new(config.max_message_size);
+                            let mut body = IncomingBody::new(&config);
                             let pending = lines.take_remaining();
-                            let (used, _) = reader.feed(&pending);
+                            let used = body.feed(&pending);
 
-                            if reader.is_complete() {
+                            if body.reader.is_complete() {
                                 let rest = pending[used..].to_vec();
                                 if let Flow::Stop = finish_data(
                                     transaction.take(),
@@ -788,7 +874,7 @@ async fn handle<S: MessageSink>(
                                     &sink,
                                     &config,
                                     peer,
-                                    reader,
+                                    body,
                                 )
                                 .await?
                                 {
@@ -796,7 +882,7 @@ async fn handle<S: MessageSink>(
                                 }
                                 lines.feed(&rest);
                             } else {
-                                data = Some(reader);
+                                data = Some(body);
                                 break;
                             }
                         }
@@ -970,12 +1056,20 @@ async fn finish_data<S: MessageSink>(
     sink: &S,
     config: &ServerConfig,
     peer: SocketAddr,
-    reader: DataReader,
+    incoming: IncomingBody,
 ) -> io::Result<Flow> {
+    // `_held` lasts to the end of this function: the message is in memory until
+    // it has been spooled.
+    let IncomingBody {
+        reader,
+        held: _held,
+        ..
+    } = incoming;
     let envelope = session.envelope().clone();
     let received = received_header(&config.hostname, session, peer, session.is_tls());
     let too_large = reader.is_too_large();
     let malformed = reader.contains_nul();
+    let shed = reader.is_shed();
     let body = reader.into_body();
 
     // The trace stack is the only loop guard that reaches beyond systems
@@ -988,6 +1082,9 @@ async fn finish_data<S: MessageSink>(
         // while the message is still theirs to report on.
         tracing::warn!(%peer, "refusing message: the body contains a NUL octet");
         Err(DataError::Malformed)
+    } else if shed {
+        tracing::warn!(%peer, "deferring a message: too many large messages at once");
+        Err(DataError::Busy)
     } else if too_large {
         Err(DataError::TooLarge)
     } else if hops >= MAX_HOPS {

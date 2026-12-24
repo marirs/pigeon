@@ -1800,11 +1800,14 @@ async fn run() -> io::Result<()> {
 
     let shared_spool = sink.spool.clone();
 
+    // One pool for both ports: the memory it protects is the host's.
+    let body_memory = pigeon_smtp::BodyMemory::default();
     let config = ServerConfig {
         hostname,
         // Cloned: the health worker holds the same handle so a renewed
         // certificate reaches the listener without a restart.
         tls: tls.clone(),
+        body_memory: body_memory.clone(),
         ..Default::default()
     };
 
@@ -1814,6 +1817,19 @@ async fn run() -> io::Result<()> {
     // parsed as root.
     privilege::drop_privilege(started.config.config().user.as_deref())
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+
+    // What the health worker reloads: the same handles the listeners serve from.
+    let inbound = &started.config.config().smtp.inbound;
+    let mut certificates: Vec<health::Certificate> = Vec::new();
+    if let (Some(certificate), Some(private_key), Some(serving)) =
+        (&inbound.tls_certificate, &inbound.tls_private_key, &tls)
+    {
+        certificates.push(health::Certificate {
+            certificate: certificate.clone(),
+            private_key: private_key.clone(),
+            serving: serving.clone(),
+        });
+    }
 
     // The submission listener, when one is configured. Its own listener and
     // its own sink: the two ports ask opposite questions — the MX asks whether
@@ -1833,8 +1849,15 @@ async fn run() -> io::Result<()> {
                 ));
             };
 
-            let tls = pigeon_smtp::tls::load(cert, key)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let serving = pigeon_smtp::tls::Serving::new(
+                pigeon_smtp::tls::load(cert, key)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+            );
+            certificates.push(health::Certificate {
+                certificate: cert.clone(),
+                private_key: key.clone(),
+                serving: serving.clone(),
+            });
 
             let listener = TcpListener::bind(addr).await.map_err(|e| {
                 io::Error::new(e.kind(), format!("cannot bind {addr} for submission: {e}"))
@@ -1853,10 +1876,11 @@ async fn run() -> io::Result<()> {
 
             let config = ServerConfig {
                 hostname: hostname_for_worker.clone(),
-                tls: Some(pigeon_smtp::tls::Serving::new(tls)),
+                tls: Some(serving),
                 // The flag that separates a submission service from an open
                 // relay: no transaction may begin without authentication.
                 require_auth: true,
+                body_memory,
                 ..Default::default()
             };
 
@@ -1957,18 +1981,7 @@ async fn run() -> io::Result<()> {
             breaker_threshold: alerts.breaker_threshold,
         },
         alerts: alert_delivery,
-        certificate: match (
-            &started.config.config().smtp.inbound.tls_certificate,
-            &started.config.config().smtp.inbound.tls_private_key,
-            &tls,
-        ) {
-            (Some(certificate), Some(private_key), Some(serving)) => Some(health::Certificate {
-                certificate: certificate.clone(),
-                private_key: private_key.clone(),
-                serving: serving.clone(),
-            }),
-            _ => None,
-        },
+        certificates,
     });
 
     // Supervised from here rather than left to a dropped handle. A panicking

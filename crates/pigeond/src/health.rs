@@ -54,8 +54,8 @@ pub struct HealthConfig<R: MxLookup> {
     /// which is the default: an operator who has not configured a recipient has
     /// not asked to be mailed.
     pub alerts: Option<AlertDelivery<R>>,
-    /// The inbound certificate to watch, if one is configured.
-    pub certificate: Option<Certificate>,
+    /// The certificates to watch, one for each listener that has one.
+    pub certificates: Vec<Certificate>,
 }
 
 /// The certificate this host serves, and where it came from.
@@ -83,12 +83,32 @@ pub struct AlertDelivery<R: MxLookup> {
     pub forwarding: crate::Forwarding<R>,
 }
 
+/// What is remembered between cycles, so that one fault is one message.
+#[derive(Default)]
+struct HostTracker {
+    domains: Tracker,
+    certificate_warned_at: Option<Instant>,
+}
+
+impl HostTracker {
+    fn certificate_warning_is_due(&mut self, now: Instant) -> bool {
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let due = self
+            .certificate_warned_at
+            .is_none_or(|at| now.duration_since(at) >= day);
+        if due {
+            self.certificate_warned_at = Some(now);
+        }
+        due
+    }
+}
+
 impl Health {
     pub fn start<R: MxLookup + 'static>(config: HealthConfig<R>) -> Self {
         let (stop, mut stopped) = watch::channel(false);
 
         let handle = tokio::spawn(async move {
-            let mut tracker = Tracker::new();
+            let mut tracker = HostTracker::default();
 
             loop {
                 if *stopped.borrow_and_update() {
@@ -125,7 +145,22 @@ impl Health {
 }
 
 /// One pass over every domain.
-async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
+async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut HostTracker) {
+    // First, and whatever the domains turn out to be: a renewal is a file that
+    // changed underneath a running process, and loading once at startup means
+    // serving an expired certificate until somebody restarts the daemon.
+    //
+    // Reloaded in every cycle, warned about once a day.
+    let expiring: Vec<Alert> = config
+        .certificates
+        .iter()
+        .filter_map(check_certificate)
+        .collect();
+    let certificate_alert = expiring
+        .into_iter()
+        .next()
+        .filter(|_| tracker.certificate_warning_is_due(Instant::now()));
+
     let Ok(conn) = pigeon_db::open(&config.db) else {
         tracing::error!("the health worker cannot open the database");
         return;
@@ -176,7 +211,7 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
         reports.push(report);
     }
 
-    if results.is_empty() {
+    if results.is_empty() && certificate_alert.is_none() {
         return;
     }
 
@@ -195,12 +230,9 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
         }
     }
 
-    // The certificate is checked in the same cycle: a renewal is a file that
-    // changed underneath a running process, and loading once at startup means
-    // serving an expired certificate until somebody restarts the daemon.
-    let certificate_alert = check_certificate(config);
-
-    let decision = tracker.cycle(&results, &config.policy, Instant::now());
+    let decision = tracker
+        .domains
+        .cycle(&results, &config.policy, Instant::now());
 
     for (domain, why) in &decision.suppressed {
         tracing::debug!(%domain, ?why, "alert suppressed");
@@ -250,9 +282,7 @@ fn activate_when_ready(conn: &rusqlite::Connection, report: &Report) -> bool {
 /// live one, and a certificate that does not is left alone with a loud message.
 /// The alternative — refusing to serve TLS because a renewal wrote a bad file —
 /// would turn a broken timer into an outage rather than a warning.
-fn check_certificate<R: MxLookup>(config: &HealthConfig<R>) -> Option<Alert> {
-    let cert = config.certificate.as_ref()?;
-
+fn check_certificate(cert: &Certificate) -> Option<Alert> {
     match pigeon_smtp::tls::load(&cert.certificate, &cert.private_key) {
         Ok(loaded) => cert.serving.replace(loaded),
         Err(e) => {

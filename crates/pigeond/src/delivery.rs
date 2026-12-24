@@ -370,7 +370,22 @@ async fn smarthost_for(
         None => None,
     };
 
+    // A smarthost whose certificate does not verify is never logged in to: the
+    // delivery defers with the reason, and the message waits in the queue.
+    let tls = if configured.username.is_some() {
+        match pigeon_smtp::tls::verified() {
+            Ok(tls) => tls,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot verify the smarthost; delivering directly instead");
+                return None;
+            }
+        }
+    } else {
+        pigeon_smtp::tls::outbound()
+    };
+
     Some(pigeon_smtp::relay::Smarthost {
+        tls,
         host: configured.host,
         port: configured.port,
         username: configured.username,
