@@ -284,12 +284,10 @@ async fn housekeeping(
     // Only with a listing that is known to be complete: an empty set claims
     // nothing is referenced, and sweeping on that claim deletes every queued
     // message.
-    if let Some(referenced) = crate::notify::referenced(queue).await {
-        match spool.sweep(&referenced).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(count = n, "swept spool files no message refers to"),
-            Err(e) => tracing::warn!(error = %e, "cannot sweep the spool"),
-        }
+    match sweep_orphans(queue, spool).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "swept spool files no message refers to"),
+        Err(e) => tracing::warn!(error = %e, "cannot sweep the spool"),
     }
 
     // Last, and on the settled: the record of a message outlives its body,
@@ -301,6 +299,21 @@ async fn housekeeping(
         Ok(0) => {}
         Ok(n) => tracing::info!(count = n, "removed the records of settled messages"),
         Err(e) => tracing::error!(error = %e, "cannot expire settled message records"),
+    }
+}
+
+/// Remove spool files no message refers to, and say how many went.
+///
+/// The listing is taken before the database is read. The other order deletes a
+/// message committed between the two.
+pub(crate) async fn sweep_orphans(
+    queue: &Queue,
+    spool: &pigeon_spool::Spool,
+) -> Result<usize, pigeon_spool::SpoolError> {
+    let settled = spool.settled().await?;
+    match crate::notify::referenced(queue).await {
+        Some(referenced) => spool.sweep(settled, &referenced).await,
+        None => Ok(0),
     }
 }
 

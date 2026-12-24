@@ -348,7 +348,9 @@ impl SubmissionSink {
         };
 
         let payload = processed.payload.as_bytes().to_vec();
-        if let Err(e) = self.spool.install(&spool_id, &[&payload]).await {
+        // Held to the end of this function, past the queue transaction.
+        let pending = self.spool.begin(&spool_id);
+        if let Err(e) = self.spool.install(&pending, &[&payload]).await {
             tracing::error!(%id, error = %e, "could not spool a submitted message");
             return Err(DataError::Temporary);
         }
@@ -405,10 +407,8 @@ impl SubmissionSink {
             }
             Err(failure) => {
                 if failure.spool_may_be_removed() {
-                    let _ = self
-                        .spool
-                        .remove(&pigeon_spool::SpoolId::new(&id).unwrap())
-                        .await;
+                    // A file left behind is an orphan the sweep collects.
+                    let _ = self.spool.remove(pending.id()).await;
                 }
                 tracing::error!(%id, error = %failure, "could not queue a submitted message");
                 Err(DataError::Temporary)

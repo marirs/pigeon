@@ -57,7 +57,10 @@ async fn an_installed_message_holds_exactly_what_was_written() {
     let m = id("msg-1");
 
     spool
-        .install(&m, &[b"Received: by pigeon\r\n", b"\r\nbody\r\n"])
+        .install(
+            &spool.begin(&m),
+            &[b"Received: by pigeon\r\n", b"\r\nbody\r\n"],
+        )
         .await
         .unwrap();
 
@@ -84,7 +87,7 @@ async fn a_spooled_message_is_not_readable_by_other_accounts() {
     let dir = Dir::new("mode");
     let spool = dir.spool();
     let m = id("msg-1");
-    spool.install(&m, &[b"body"]).await.unwrap();
+    spool.install(&spool.begin(&m), &[b"body"]).await.unwrap();
 
     let mode = std::fs::metadata(spool.path(&m))
         .unwrap()
@@ -104,9 +107,15 @@ async fn an_existing_message_is_never_replaced() {
     let spool = dir.spool();
     let m = id("msg-1");
 
-    spool.install(&m, &[b"the original"]).await.unwrap();
+    spool
+        .install(&spool.begin(&m), &[b"the original"])
+        .await
+        .unwrap();
 
-    let err = spool.install(&m, &[b"the replacement"]).await.unwrap_err();
+    let err = spool
+        .install(&spool.begin(&m), &[b"the replacement"])
+        .await
+        .unwrap_err();
     assert!(matches!(err, SpoolError::Collision(_)), "{err:?}");
 
     assert_eq!(spool.read(&m).await.unwrap(), b"the original");
@@ -126,7 +135,7 @@ async fn a_removed_message_is_gone_and_removing_it_again_is_fine() {
     let spool = dir.spool();
     let m = id("msg-1");
 
-    spool.install(&m, &[b"body"]).await.unwrap();
+    spool.install(&spool.begin(&m), &[b"body"]).await.unwrap();
     spool.remove(&m).await.unwrap();
     assert!(dir.entries().is_empty(), "{:?}", dir.entries());
 
@@ -144,9 +153,9 @@ async fn the_identifier_after_removal_can_be_used_again() {
     let spool = dir.spool();
     let m = id("msg-1");
 
-    spool.install(&m, &[b"first"]).await.unwrap();
+    spool.install(&spool.begin(&m), &[b"first"]).await.unwrap();
     spool.remove(&m).await.unwrap();
-    spool.install(&m, &[b"second"]).await.unwrap();
+    spool.install(&spool.begin(&m), &[b"second"]).await.unwrap();
     assert_eq!(spool.read(&m).await.unwrap(), b"second");
 }
 
@@ -200,7 +209,10 @@ async fn a_partial_write_leaves_nothing_behind() {
     let m = id("msg-1");
     std::fs::create_dir(spool.path(&m)).unwrap();
 
-    let err = spool.install(&m, &[b"body"]).await.unwrap_err();
+    let err = spool
+        .install(&spool.begin(&m), &[b"body"])
+        .await
+        .unwrap_err();
     assert!(matches!(err, SpoolError::Collision(_)), "{err:?}");
 
     assert_eq!(
@@ -222,11 +234,14 @@ async fn a_file_being_installed_is_not_swept() {
     let m = id("msg-1");
 
     let pending = spool.begin(&m);
-    spool.install(&m, &[b"body"]).await.unwrap();
+    spool.install(&pending, &[b"body"]).await.unwrap();
 
     let referenced = std::collections::HashSet::new();
     assert_eq!(
-        spool.sweep(&referenced).await.unwrap(),
+        spool
+            .sweep(spool.settled().await.unwrap(), &referenced)
+            .await
+            .unwrap(),
         0,
         "the sweep took a file that was mid-install"
     );
@@ -235,8 +250,32 @@ async fn a_file_being_installed_is_not_swept() {
     // Once the transaction is done, the guard goes — and if the transaction did
     // not commit, the file is nobody's.
     drop(pending);
-    assert_eq!(spool.sweep(&referenced).await.unwrap(), 1);
+    assert_eq!(
+        spool
+            .sweep(spool.settled().await.unwrap(), &referenced)
+            .await
+            .unwrap(),
+        1
+    );
     assert!(!spool.path(&m).exists());
+}
+
+#[tokio::test]
+async fn a_message_committed_after_the_listing_is_not_swept() {
+    // The listing is taken first and the database read second, so a message
+    // that commits in between was never a candidate.
+    let dir = Dir::new("sweep-late-commit");
+    let spool = dir.spool();
+    let m = id("msg-1");
+
+    let pending = spool.begin(&m);
+    spool.install(&pending, &[b"body"]).await.unwrap();
+    let settled = spool.settled().await.unwrap();
+    drop(pending);
+
+    let stale = std::collections::HashSet::new();
+    assert_eq!(spool.sweep(settled, &stale).await.unwrap(), 0);
+    assert!(spool.path(&m).exists(), "a late commit lost its body");
 }
 
 #[tokio::test]
@@ -244,10 +283,16 @@ async fn a_referenced_file_is_never_swept() {
     let dir = Dir::new("sweep-referenced");
     let spool = dir.spool();
     let m = id("msg-1");
-    spool.install(&m, &[b"body"]).await.unwrap();
+    spool.install(&spool.begin(&m), &[b"body"]).await.unwrap();
 
     let referenced: std::collections::HashSet<String> = ["msg-1".to_string()].into_iter().collect();
-    assert_eq!(spool.sweep(&referenced).await.unwrap(), 0);
+    assert_eq!(
+        spool
+            .sweep(spool.settled().await.unwrap(), &referenced)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(spool.path(&m).exists(), "a queued message was swept");
 }
 
@@ -262,7 +307,10 @@ async fn the_sweep_leaves_partial_files_alone() {
 
     assert_eq!(
         spool
-            .sweep(&std::collections::HashSet::new())
+            .sweep(
+                spool.settled().await.unwrap(),
+                &std::collections::HashSet::new()
+            )
             .await
             .unwrap(),
         0
@@ -279,15 +327,18 @@ async fn after_a_restart_an_uncommitted_file_is_collectable() {
     {
         let spool = dir.spool();
         let m = id("msg-1");
-        let _pending = spool.begin(&m);
-        spool.install(&m, &[b"body"]).await.unwrap();
+        let pending = spool.begin(&m);
+        spool.install(&pending, &[b"body"]).await.unwrap();
         // The process ends here, guard and register with it.
     }
 
     let after_restart = dir.spool();
     assert_eq!(
         after_restart
-            .sweep(&std::collections::HashSet::new())
+            .sweep(
+                after_restart.settled().await.unwrap(),
+                &std::collections::HashSet::new()
+            )
             .await
             .unwrap(),
         1,

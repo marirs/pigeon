@@ -168,7 +168,7 @@ async fn generate(
     // Registered before it is written, so the sweep leaves it alone until the
     // transaction below has decided its fate.
     let pending = spool.begin(&dsn_spool_id);
-    if let Err(e) = spool.install(&dsn_spool_id, &[&body]).await {
+    if let Err(e) = spool.install(&pending, &[&body]).await {
         tracing::error!(error = %e, "cannot spool a report");
         return false;
     }

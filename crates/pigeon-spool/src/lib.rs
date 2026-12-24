@@ -39,7 +39,7 @@ pub mod store;
 
 pub use accept::{AcceptFailure, Acceptance, Destination, Reconciled, accept};
 pub use queue::{Applied, Claim, Outcome, claim, complete};
-pub use store::{InvalidSpoolId, Spool, SpoolError, SpoolId};
+pub use store::{InvalidSpoolId, Pending, Spool, SpoolError, SpoolId};
 
 // M3: lease-based claim, exponential backoff, bounce via SRS. The writer is
 // in `store`.

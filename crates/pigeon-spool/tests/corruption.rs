@@ -136,7 +136,10 @@ fn a_truncated_spool_file_does_not_become_a_shorter_message() {
         .unwrap();
     runtime.block_on(async {
         spool
-            .install(&id, &[b"Subject: hi\r\n\r\nthe whole message\r\n"])
+            .install(
+                &spool.begin(&id),
+                &[b"Subject: hi\r\n\r\nthe whole message\r\n"],
+            )
             .await
             .unwrap();
     });

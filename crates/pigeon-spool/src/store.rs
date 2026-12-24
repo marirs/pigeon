@@ -124,6 +124,13 @@ pub struct Pending {
     active: Arc<Mutex<HashSet<String>>>,
 }
 
+/// Messages on disk with no install in progress, as [`Spool::settled`] saw them.
+///
+/// Built only there, so a sweep cannot be handed a listing taken after the
+/// database was read.
+#[derive(Debug)]
+pub struct Settled(Vec<String>);
+
 impl Pending {
     pub fn id(&self) -> &SpoolId {
         &self.id
@@ -158,42 +165,59 @@ impl Spool {
         }
     }
 
-    /// Remove spool files that nothing refers to and nothing is installing.
+    /// List the messages on disk that nothing is installing.
     ///
-    /// `referenced` is what the database knows about. Anything on disk that is
-    /// neither referenced nor mid-install was written by an acceptance that
-    /// crashed before its commit: the sender was never told `250`, so the file
-    /// is nobody's.
-    ///
-    /// Returns how many were removed.
-    pub async fn sweep(&self, referenced: &HashSet<String>) -> Result<usize, SpoolError> {
+    /// The first half of a sweep, and it has to come first. An install leaves
+    /// the register only after its transaction has ended, so a file seen here
+    /// is one whose rows, if there are any, are already committed. Reading the
+    /// database *afterwards* therefore sees every one of them. Reading it
+    /// before would miss a message committed between the two, and the sweep
+    /// would delete mail its sender was told `250` for.
+    pub async fn settled(&self) -> Result<Settled, SpoolError> {
         let mut entries = tokio::fs::read_dir(&self.root)
             .await
             .map_err(|e| SpoolError::io(format!("reading {}", self.root.display()), e))?;
 
-        let mut removed = 0;
+        let mut stems = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
+            // Partial files are left alone: one may belong to a write that is
+            // in progress this instant, and deleting it destroys mail in
+            // flight to save a few bytes.
             let Some(stem) = name.strip_suffix(".eml") else {
-                // Partial files are left alone: one may belong to a write that
-                // is in progress this instant, and deleting it destroys mail in
-                // flight to save a few bytes.
                 continue;
             };
-            if referenced.contains(stem) {
-                continue;
-            }
+            // Mid-install, or the register is poisoned. Either way, leaving
+            // the file is the safe direction.
             if self.active.lock().map(|a| a.contains(stem)).unwrap_or(true) {
-                // Mid-install, or the register is poisoned. Either way, leaving
-                // the file is the safe direction.
                 continue;
             }
+            stems.push(stem.to_string());
+        }
+        Ok(Settled(stems))
+    }
 
-            match tokio::fs::remove_file(entry.path()).await {
+    /// Remove the settled files that nothing refers to.
+    ///
+    /// `referenced` is what the database knows about, read *after* `settled`
+    /// was listed. A settled file it does not name was written by an
+    /// acceptance that ended without a commit: the sender was never told
+    /// `250`, so the file is nobody's.
+    ///
+    /// Returns how many were removed.
+    pub async fn sweep(
+        &self,
+        settled: Settled,
+        referenced: &HashSet<String>,
+    ) -> Result<usize, SpoolError> {
+        let mut removed = 0;
+        for stem in settled.0.iter().filter(|s| !referenced.contains(*s)) {
+            let path = self.root.join(format!("{stem}.eml"));
+            match tokio::fs::remove_file(&path).await {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    tracing::warn!(path = %entry.path().display(), error = %e, "cannot sweep");
+                    tracing::warn!(path = %path.display(), error = %e, "cannot sweep");
                 }
             }
         }
@@ -224,7 +248,12 @@ impl Spool {
     ///
     /// Returns once a crash could not lose it — which is what makes it safe for
     /// the caller to commit queue rows referring to it.
-    pub async fn install(&self, id: &SpoolId, parts: &[&[u8]]) -> Result<(), SpoolError> {
+    ///
+    /// Takes the guard from [`Spool::begin`] rather than the identifier, so a
+    /// file cannot be installed without being registered. The caller holds the
+    /// guard until its transaction has committed or rolled back.
+    pub async fn install(&self, pending: &Pending, parts: &[&[u8]]) -> Result<(), SpoolError> {
+        let id = pending.id();
         let tmp = self.temp_path(id);
         let final_path = self.path(id);
 

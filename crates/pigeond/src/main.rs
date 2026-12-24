@@ -954,7 +954,8 @@ impl MessageSink for SpoolSink {
 /// only inserts (R-2, `M3-DESIGN.md` §4).
 struct Prepared {
     id: String,
-    spool_id: pigeon_spool::SpoolId,
+    /// Keeps the sweep away from the file until the queue transaction ends.
+    pending: pigeon_spool::Pending,
     group: routing::Group,
     size: usize,
     /// What the pipeline reported, for the log.
@@ -1100,7 +1101,8 @@ impl SpoolSink {
             // One buffer: the pipeline's output already carries the trace
             // header, the authentication results and the ARC set.
             let payload = processed.payload.as_bytes().to_vec();
-            if let Err(e) = self.install(&spool_id, "", &payload).await {
+            let pending = self.spool.begin(&spool_id);
+            if let Err(e) = self.spool.install(&pending, &[&payload]).await {
                 // A 451 tells the sender to try again later. Answering 250 for
                 // a message that never reached disk would silently lose it,
                 // since the sender then considers it delivered.
@@ -1111,7 +1113,7 @@ impl SpoolSink {
 
             prepared.push(Prepared {
                 id: group_id,
-                spool_id,
+                pending,
                 size: payload.len(),
                 group,
                 outcome: Some(processed),
@@ -1235,7 +1237,7 @@ impl SpoolSink {
     /// uncertain commit, where rows may already point at these files.
     async fn discard(&self, prepared: &[Prepared]) {
         for group in prepared {
-            if let Err(e) = self.spool.remove(&group.spool_id).await {
+            if let Err(e) = self.spool.remove(group.pending.id()).await {
                 tracing::warn!(id = %group.id, error = %e, "could not remove an orphaned spool file");
             }
         }
@@ -1273,26 +1275,6 @@ impl SpoolSink {
         format!("{secs:010}-{boot:08x}-{n:06}", boot = self.boot)
     }
 
-    /// Put the message on disk so that a `250` can be promised.
-    ///
-    /// Writes, fsyncs, installs without clobbering, and fsyncs the directory.
-    /// The envelope is no longer written beside it: the sender and the
-    /// recipients live in `message`, `original_recipient` and `delivery` rows,
-    /// which is also what makes them queryable and retryable.
-    async fn install(
-        &self,
-        spool_id: &pigeon_spool::SpoolId,
-        received: &str,
-        body: &[u8],
-    ) -> io::Result<()> {
-        // Header then body, written in sequence rather than concatenated, so
-        // the message is not copied to prepend a few hundred bytes to it.
-        self.spool
-            .install(spool_id, &[received.as_bytes(), body])
-            .await
-            .map_err(io::Error::from)
-    }
-
     /// Queue what was just spooled, and decide what the sender is told.
     ///
     /// The acceptance boundary: `250` means these rows are committed, not that
@@ -1321,7 +1303,7 @@ impl SpoolSink {
         let acceptances: Vec<Acceptance> = prepared
             .iter()
             .map(|group| Acceptance {
-                spool_id: group.spool_id.clone(),
+                spool_id: group.pending.id().clone(),
                 return_path: envelope.sender.clone(),
                 original_sender: original_sender.to_string(),
                 size_bytes: group.size as i64,
@@ -1445,7 +1427,7 @@ async fn prepare_spool(dir: &Path) -> io::Result<()> {
     // will not start for a reason that no longer exists.
     spool.remove(&probe_id).await.map_err(io::Error::from)?;
     spool
-        .install(&probe_id, &[b"probe"])
+        .install(&spool.begin(&probe_id), &[b"probe"])
         .await
         .map_err(io::Error::from)?;
     spool.remove(&probe_id).await.map_err(io::Error::from)?;
@@ -1765,6 +1747,9 @@ async fn run() -> io::Result<()> {
 
     let sink = SpoolSink {
         queue: queue.clone(),
+        // The register of installs in progress lives in this value. Every user
+        // of the directory holds a clone of it, or the sweep cannot see what
+        // the others are writing.
         spool: pigeon_spool::Spool::new(sink_dir.clone()),
         auth: auth.clone(),
         counter: Arc::new(AtomicU64::new(0)),
@@ -1772,6 +1757,8 @@ async fn run() -> io::Result<()> {
         abuse,
         disk: Arc::new(Disk::new(sink_dir.clone(), DISK_FLOOR)),
     };
+
+    let shared_spool = sink.spool.clone();
 
     let config = ServerConfig {
         hostname,
@@ -1815,7 +1802,7 @@ async fn run() -> io::Result<()> {
             })?;
 
             let sink = submission::SubmissionSink {
-                spool: pigeon_spool::Spool::new(sink_dir.clone()),
+                spool: shared_spool.clone(),
                 queue: queue.clone(),
                 auth: auth.clone(),
                 counter: Arc::new(AtomicU64::new(0)),
@@ -2239,6 +2226,50 @@ mod tests {
         .await
     }
 
+    /// Acceptance and the orphan sweep run at once on a live host. A sweep
+    /// that reads its two sources in the wrong order, or cannot see an install
+    /// in progress, deletes mail the sender was just told `250` for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_sweep_never_takes_a_message_that_was_acknowledged() {
+        let tmp = TempDir::new("sweep-race");
+        let (sink, _db) = queued_sink_for(
+            tmp.path(),
+            vec![test_domain("example.com", "mailbox@provider.example")],
+        );
+
+        let (queue, spool) = (sink.queue.clone(), sink.spool.clone());
+        let sweeper = tokio::spawn(async move {
+            loop {
+                delivery::sweep_orphans(&queue, &spool).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Several senders at once, so commits land while a sweep is between
+        // its two reads.
+        let mut senders = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let sink = sink.clone();
+            senders.spawn(async move {
+                let mut acknowledged = Vec::new();
+                for _ in 0..25 {
+                    let id = accept_message(&sink, "alice@remote.test", &["a@example.com"]).await;
+                    acknowledged.push(id.expect("the message should be accepted"));
+                }
+                acknowledged
+            });
+        }
+        let acknowledged = senders.join_all().await.concat();
+        assert!(!sweeper.is_finished(), "the sweeper stopped early");
+        sweeper.abort();
+
+        let lost: Vec<_> = acknowledged
+            .iter()
+            .filter(|id| !tmp.path().join(format!("{id}-g0.eml")).exists())
+            .collect();
+        assert!(lost.is_empty(), "acknowledged mail was swept: {lost:?}");
+    }
+
     // ------------------------------------------------------ the delivery loop
 
     /// A queue with `n` due deliveries and their spool files, plus a deliverer
@@ -2265,7 +2296,10 @@ mod tests {
             let spool_id = pigeon_spool::SpoolId::new(&format!("msg-{i}")).unwrap();
             if write_bodies {
                 spool
-                    .install(&spool_id, &[b"From: <a@remote.test>\r\n\r\nbody\r\n"])
+                    .install(
+                        &spool.begin(&spool_id),
+                        &[b"From: <a@remote.test>\r\n\r\nbody\r\n"],
+                    )
                     .await
                     .unwrap();
             }
@@ -2990,7 +3024,8 @@ mod tests {
     fn prepared_group(id: &str, group: routing::Group) -> Prepared {
         Prepared {
             id: id.to_string(),
-            spool_id: pigeon_spool::SpoolId::new(id).unwrap(),
+            pending: pigeon_spool::Spool::new("unused")
+                .begin(&pigeon_spool::SpoolId::new(id).unwrap()),
             group,
             size: 10,
             outcome: None,
@@ -5426,8 +5461,12 @@ mod tests {
     #[tokio::test]
     async fn the_spool_survey_separates_messages_from_abandoned_temporaries() {
         let tmp = TempDir::new("survey");
-        pigeon_spool::Spool::new(tmp.path().to_path_buf())
-            .install(&pigeon_spool::SpoolId::new("a").unwrap(), &[b"one"])
+        let spool = pigeon_spool::Spool::new(tmp.path().to_path_buf());
+        spool
+            .install(
+                &spool.begin(&pigeon_spool::SpoolId::new("a").unwrap()),
+                &[b"one"],
+            )
             .await
             .unwrap();
         // What a crash between create and link leaves.
