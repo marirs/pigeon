@@ -34,14 +34,17 @@ pub fn one(
     {
         return Err(pigeon_db::DbError::NoSuchDomain(name).into());
     }
-    let report = run(conn, config, &[name])?;
-    let report = report.into_iter().next().expect("one domain, one report");
+    let (host, reports) = run(conn, config, &[name])?;
+    let report = reports.into_iter().next().expect("one domain, one report");
     let activated = activate_ready(conn, std::slice::from_ref(&report), open_for_writing)?;
 
     if json {
-        crate::json::ok(render_json(&report, &activated));
+        let mut value = render_json(&report, &activated);
+        value["host"] = render_json(&host, &[]);
+        crate::json::ok(value);
     } else {
         print_report(&report, &activated);
+        print_host(&host);
     }
     Ok(verdict(std::slice::from_ref(&report)))
 }
@@ -67,11 +70,12 @@ pub fn all(
         return Ok(crate::exit::OK);
     }
 
-    let reports = run(conn, config, &names)?;
+    let (host, reports) = run(conn, config, &names)?;
     let activated = activate_ready(conn, &reports, open_for_writing)?;
 
     if json {
         crate::json::ok(serde_json::json!({
+            "host": render_json(&host, &[]),
             "domains": reports.iter().map(|r| render_json(r, &activated)).collect::<Vec<_>>(),
         }));
     } else {
@@ -81,6 +85,7 @@ pub fn all(
             }
             print_report(report, &activated);
         }
+        print_host(&host);
     }
     Ok(verdict(&reports))
 }
@@ -131,7 +136,8 @@ fn activate_ready(
     }))
 }
 
-/// Resolve and check, on a runtime of its own.
+/// Resolve and check, on a runtime of its own. Returns the report about this
+/// host, then one for each domain.
 ///
 /// The CLI is otherwise synchronous, and making it async everywhere for one
 /// command would be paying for the whole tool to look like a daemon.
@@ -139,7 +145,7 @@ fn run(
     conn: &rusqlite::Connection,
     config: &pigeon_config::Config,
     domains: &[String],
-) -> anyhow::Result<Vec<Report>> {
+) -> anyhow::Result<(Report, Vec<Report>)> {
     let expectations: Vec<(String, Expected)> = domains
         .iter()
         .map(|name| {
@@ -181,11 +187,22 @@ fn run(
         let resolver = pigeon_dns::SystemResolver::from_system()
             .map_err(|e| anyhow::anyhow!("cannot build a resolver: {e}"))?;
 
+        // The addresses the operator listed, or else the ones the host's name
+        // has. Asking the network interfaces would find private ones behind NAT.
+        let mut addresses = config.smtp.inbound.self_addresses.clone();
+        if addresses.is_empty() {
+            addresses = resolver
+                .lookup_a(&config.hostname)
+                .await
+                .unwrap_or_default();
+        }
+        let host = pigeon_dns::validate::check_host(&resolver, &config.hostname, &addresses).await;
+
         let mut reports = Vec::with_capacity(expectations.len());
         for (name, expected) in &expectations {
             reports.push(pigeon_dns::validate::check(&resolver, name, expected).await);
         }
-        Ok(reports)
+        Ok((host, reports))
     })
 }
 
@@ -237,6 +254,15 @@ fn print_report(report: &Report, activated: &[String]) {
     print_findings(report);
     if activated.contains(&report.domain) {
         println!("\n  This domain is now active and accepts mail.");
+    }
+}
+
+/// The host's own findings, when there are any. They never change the verdict:
+/// reverse DNS decides how far mail from here is trusted, not whether it moves.
+fn print_host(host: &Report) {
+    if !host.findings.is_empty() || !host.unknown.is_empty() {
+        println!("\nThis host, {}\n", host.domain);
+        print_findings(host);
     }
 }
 

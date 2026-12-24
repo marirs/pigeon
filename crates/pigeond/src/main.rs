@@ -1568,7 +1568,7 @@ async fn run() -> io::Result<()> {
                 io::ErrorKind::InvalidInput,
                 "PIGEON_CONFIG is unset. pigeond needs a configuration file: it holds the \n\
                  database that carries the routing table, the spool directory and the SRS \n\
-                 key ring. See docs/CONFIG.md.",
+                 key ring. See docs/DEPLOY.md.",
             )
         })?;
 

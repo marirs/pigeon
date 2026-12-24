@@ -518,7 +518,13 @@ fn main() -> ExitCode {
     let mut cli = Cli::parse();
     cli.config = cli.config.take().or_else(|| default_config(&cli));
     match run(&cli) {
-        Ok(code) => exit::code(code),
+        Ok(code) => {
+            // The commands word their results as done, because usually it is.
+            if cli.dry_run {
+                eprintln!("\nDry run: nothing was changed.");
+            }
+            exit::code(code)
+        }
         Err(e) => {
             // Under `--json` the failure is still exactly one JSON value on
             // stdout. A consumer parses stdout unconditionally and branches on
@@ -2091,7 +2097,10 @@ EXAMPLES
 /// The help the argument parser writes, for nouns with nothing to add to it.
 fn print_generated_help(noun: &str) {
     use clap::CommandFactory;
-    match Cli::command().find_subcommand_mut(noun) {
+    let mut cli = Cli::command();
+    // Fills in the full command name and the shared options.
+    cli.build();
+    match cli.find_subcommand_mut(noun) {
         Some(command) => println!("{}", command.render_help()),
         None => print_overview(),
     }

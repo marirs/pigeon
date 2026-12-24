@@ -308,10 +308,14 @@ async fn check_mx(resolver: &SystemResolver, domain: &str, expected: &Expected, 
             Finding::new(
                 Severity::Fatal,
                 "mx.elsewhere",
-                format!(
-                    "{domain} publishes MX records for {} and none for {ours}",
-                    named.join(", ")
-                ),
+                match named.iter().all(String::is_empty) {
+                    // RFC 7505: a single MX of `.`.
+                    true => format!("{domain} publishes an MX record that says it accepts no mail"),
+                    false => format!(
+                        "{domain} publishes MX records for {} and none for {ours}",
+                        named.join(", ")
+                    ),
+                },
             )
             .with_fix(format!("{domain}. IN MX 10 {ours}.")),
         );

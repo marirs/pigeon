@@ -1,0 +1,14 @@
+#!/bin/sh
+# Copies a certificate certbot has issued to where Pigeon can read it.
+#
+# certbot's private keys are readable by root alone and Pigeon does not run as
+# root. Install as /etc/letsencrypt/renewal-hooks/deploy/pigeon, executable;
+# certbot runs it after each renewal and sets RENEWED_LINEAGE.
+#
+# Pigeon notices the new files by itself within a quarter of an hour.
+set -eu
+
+tls=/var/lib/pigeon/tls
+install -d -m0700 -o pigeon -g pigeon "$tls"
+install -m0600 -o pigeon -g pigeon "$RENEWED_LINEAGE/privkey.pem" "$tls/privkey.pem"
+install -m0600 -o pigeon -g pigeon "$RENEWED_LINEAGE/fullchain.pem" "$tls/fullchain.pem"

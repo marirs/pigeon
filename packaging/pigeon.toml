@@ -1,0 +1,42 @@
+# Pigeon configuration. Install as /etc/pigeon/pigeon.toml.
+#
+# The lines to change are marked CHANGE. Everything else has a working value.
+
+# CHANGE: the name this host calls itself. It goes in every Received: header and
+# every EHLO, and its forward and reverse DNS have to agree with your address.
+hostname = "mx.example.com"
+
+# The account to run as when started as root. The systemd unit never starts it
+# as root, and then this is ignored.
+user = "pigeon"
+
+database        = "/var/lib/pigeon/pigeon.db"
+spool           = "/var/lib/pigeon/spool"
+keys            = "/var/lib/pigeon/keys"
+secrets         = "/var/lib/pigeon/secrets"
+srs_secret_file = "/var/lib/pigeon/srs.key"
+
+[smtp.inbound]
+listen = "0.0.0.0:25"
+
+# Uncomment both once the certificate is in place. Without them mail still
+# arrives, unencrypted.
+# tls_certificate = "/var/lib/pigeon/tls/fullchain.pem"
+# tls_private_key = "/var/lib/pigeon/tls/privkey.pem"
+
+# This host's public addresses, when it is behind NAT or has several. They let
+# Pigeon notice that a destination is itself, and check reverse DNS.
+# self_addresses = ["203.0.113.10"]
+
+# Uncomment to let your own applications send mail. The certificate is required.
+# [smtp.submission]
+# listen = "0.0.0.0:587"
+# tls_certificate = "/var/lib/pigeon/tls/fullchain.pem"
+# tls_private_key = "/var/lib/pigeon/tls/privkey.pem"
+
+# CHANGE and enable: where Pigeon writes to when a domain stops working. The
+# identity must not be on a domain this host carries.
+[alerts]
+enabled = false
+# identity = "pigeon@some-other-domain.example"
+# to       = "you@your-mailbox.example"
