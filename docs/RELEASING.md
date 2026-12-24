@@ -4,13 +4,15 @@ For the maintainer. Pushing a version tag builds the files, signs their checksum
 
 ## The signing key, once
 
-The key signs `SHA256SUMS` in every release, and a tag without it stops in the first job.
+The key signs `SHA256SUMS` in every release, and a tag without it stops in the first job. Run these from the top folder of the repository:
 
 ```bash
 mkdir -p -m 700 ~/.minisign
-minisign -G -W -p packaging/minisign.pub -s ~/.minisign/pigeon.key
+minisign -G -E -W -p packaging/minisign.pub -s ~/.minisign/pigeon.key
 gh secret set MINISIGN_KEY --repo marirs/pigeon < ~/.minisign/pigeon.key
 ```
+
+`-E` makes an Ed25519 key, which every version of minisign reads. Without it, minisign 2 makes a kind that 0.12 and older cannot use, and those are what Ubuntu ships. Older versions have no `-E` and make Ed25519 keys anyway.
 
 `-W` makes a key without a password, because the workflow has nobody to type one. Anyone who can read the file can sign as Pigeon: keep a copy somewhere safe and offline, and never commit it. Commit the public half, `packaging/minisign.pub`.
 

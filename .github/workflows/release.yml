@@ -41,6 +41,12 @@ jobs:
             echo "::error::packaging/minisign.pub is missing"
             exit 1
           fi
+          # Ed25519 public keys start with RW. The runner's minisign, and the
+          # one most people have, cannot read the newer SLH-DSA kind.
+          if ! grep -q '^RW' packaging/minisign.pub; then
+            echo "::error::packaging/minisign.pub is not an Ed25519 key"
+            exit 1
+          fi
 
   build:
     needs: check
@@ -134,7 +140,7 @@ jobs:
         with:
           subject-path: dist/*.tar.gz
 
-      # The key has no password (`minisign -G -W`), because nobody is there to
+      # The key has no password (`minisign -G -E -W`), because nobody is there to
       # type one. Checking against the public half in the repository catches a
       # secret and a public key that are not a pair.
       - name: Sign the checksums
