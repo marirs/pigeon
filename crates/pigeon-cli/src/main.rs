@@ -355,6 +355,9 @@ enum AlertsVerb {
 
 #[derive(Subcommand)]
 enum SrsVerb {
+    /// Create the ring with its first key. Needed once, before the daemon
+    /// starts.
+    Init,
     /// Show the ring: which key signs, which still verify, and when each may
     /// be deleted.
     Keys,
@@ -512,7 +515,8 @@ enum RouteVerb {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.config = cli.config.take().or_else(|| default_config(&cli));
     match run(&cli) {
         Ok(code) => exit::code(code),
         Err(e) => {
@@ -582,6 +586,19 @@ fn classify(e: &anyhow::Error) -> u8 {
         return exit::DATABASE;
     }
     exit::USAGE
+}
+
+/// The path the packaged service and the install guide use.
+const DEFAULT_CONFIG: &str = "/etc/pigeon/pigeon.toml";
+
+/// The configuration to use when none was named.
+///
+/// `sudo -u pigeon pigeon ...` drops the caller's environment, so a
+/// `PIGEON_CONFIG` exported in the shell never arrives. Not used with `--db`: a
+/// command pointed at some other database must not write this host's keys.
+fn default_config(cli: &Cli) -> Option<PathBuf> {
+    let installed = PathBuf::from(DEFAULT_CONFIG);
+    (cli.config.is_none() && cli.db.is_none() && installed.exists()).then_some(installed)
 }
 
 /// Where the database lives.
@@ -656,11 +673,6 @@ fn apply<T>(
 
 /// Say what the change means for a daemon that is already running.
 ///
-/// Two things are true and the note has to carry both. The daemon *does* pick
-/// the change up on its own now, and it does not route mail from that table
-/// until Milestone 3. Claiming only the first would tell an operator their
-/// forwarding had changed.
-///
 /// It states the *cadence*, not a deadline. `POLL` is the sleep between
 /// iterations, so the interval from commit to published is that sleep plus the
 /// rebuild, and longer when a commit lands during snapshot construction and is
@@ -680,8 +692,7 @@ fn note_reload(cli: &Cli) {
         note(
             cli,
             &format!(
-                "\nA running pigeond polls for routing changes every {:?}; it does not \
-                 route mail from that table until Milestone 3.",
+                "\nA running pigeond checks for changes every {:?} and applies them itself.",
                 pigeon_route::reload::POLL
             ),
         );
@@ -917,6 +928,7 @@ fn run(cli: &Cli) -> anyhow::Result<u8> {
                     print_help("srs");
                     Ok(exit::OK)
                 }
+                Some(SrsVerb::Init) => srs::init(&path, cli.json),
                 Some(SrsVerb::Keys) => srs::keys(&path, cli.json),
                 Some(SrsVerb::Rotate) => srs::rotate(&path, cli.json),
             }
@@ -1861,14 +1873,29 @@ USAGE
   pigeon <command> [options]
 
 SETUP
+  srs         create the key ring that signs return paths
   domain      add and configure a domain
   alias       forward an address to a mailbox
   catchall    forward everything else
   destination where your mail lands, across all domains
+  import      add aliases from a CSV file
 
 INSPECT
+  health      is this host working?
   route       trace where an address would go
+  queue       mail waiting to be delivered
   domains     act on every domain at once
+
+SENDING
+  auth        applications allowed to send through this host
+  relay       upstream relays this host can send through
+  send        send one message, for diagnostics
+  alerts      operator notifications
+
+KEEPING IT SAFE
+  backup      copy the database
+  verify      check a database or a backup
+  config      keep a second node saying the same thing
 
   pigeon <command> --help   for detail on any of these
 
@@ -1956,6 +1983,9 @@ VERBS
   show       status, destination and alias count
   check      compare published DNS with what this host needs
   forward    set where this domain's mail goes by default
+  relay      send this domain's mail through an upstream relay
+  outbound   allow or stop sending as this domain through port 587
+  ed25519    add an Ed25519 signing key alongside the RSA one
   enable     allow this domain to receive mail
   disable    stop this domain receiving mail
 
@@ -2054,7 +2084,16 @@ EXAMPLES
   pigeon route inbound hello@example.com
   pigeon route inbound unknown@example.com --json"#
         ),
-        _ => print_overview(),
+        _ => print_generated_help(noun),
+    }
+}
+
+/// The help the argument parser writes, for nouns with nothing to add to it.
+fn print_generated_help(noun: &str) {
+    use clap::CommandFactory;
+    match Cli::command().find_subcommand_mut(noun) {
+        Some(command) => println!("{}", command.render_help()),
+        None => print_overview(),
     }
 }
 
@@ -2089,21 +2128,14 @@ fn activation<'a>(
     (!cli.dry_run).then_some(open)
 }
 
-/// The configuration the DNS checks need: this host's name, and nothing else.
-///
-/// `--config` is not required. The checks compare a domain's published records
-/// against this host's name, and an operator running the CLI beside the
-/// database has already told us that name — through the configuration file when
-/// there is one, and through `--hostname` when there is not. Refusing to check
-/// DNS without a full daemon configuration would make the most useful
-/// diagnostic the hardest one to run.
+/// The configuration, for commands that need this host's name or addresses.
 fn config_for_checks(cli: &Cli) -> anyhow::Result<pigeon_config::Config> {
     if let Some(p) = &cli.config {
         return Ok(pigeon_config::Config::load(p)?);
     }
     anyhow::bail!(
-        "checking DNS needs to know this host's name, which is in the configuration file.\n\n  \
-         pigeon --config /etc/pigeon/pigeon.toml domain check <domain>"
+        "this command needs the configuration file, which holds this host's name.\n\n  \
+         There is none at {DEFAULT_CONFIG}; name yours with --config or PIGEON_CONFIG."
     )
 }
 
@@ -2675,14 +2707,10 @@ fn reports_json(reports: &[pigeon_route::Report]) -> Vec<serde_json::Value> {
 
 /// Printed to stderr after every `route inbound`, in both output modes.
 ///
-/// Milestone 1's exit criterion is that this command predicts the control
-/// plane, and Milestone 3's is that it predicts the daemon. Until then the
-/// difference has to be said where somebody would rely on it — which under
-/// `--json` means stderr, not silence.
-const ROUTE_CAVEAT: &str = "\nNote: pigeond does not yet route from this table — acceptance still comes \
-     from PIGEON_ACCEPT and delivery from PIGEON_FORWARD_TO. This predicts the \
-     control plane, not the running daemon — that is Milestone 3. See \
-     docs/M1-FINDINGS.md.";
+/// The daemon applies a change a moment after it is committed, so for that
+/// moment the two can differ.
+const ROUTE_CAVEAT: &str = "\nNote: answered from the database. A running pigeond picks up a change \
+     to it a few seconds after it is made.";
 
 // ------------------------------------------------------------------ import
 

@@ -279,3 +279,32 @@ fn an_unreadable_ring_is_refused_rather_than_replaced() {
     assert!(!ok, "a rotation ran against an unreadable ring");
     assert_eq!(f.ring(), before);
 }
+
+#[test]
+fn init_writes_a_ring_the_daemon_reads_and_never_replaces_one() {
+    let f = Fixture::new("init");
+    std::fs::remove_file(f.ring_path()).unwrap();
+    let init = || {
+        Command::new(env!("CARGO_BIN_EXE_pigeon"))
+            .args(["srs", "init", "--config"])
+            .arg(f.dir.join("pigeon.toml"))
+            .output()
+            .unwrap()
+    };
+
+    let first = init();
+    assert!(first.status.success(), "{first:?}");
+    let ring = pigeon_auth::srs::KeyRing::load(&f.ring_path()).unwrap();
+    assert_eq!(ring.keys().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(f.ring_path()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+    }
+
+    // A second run would orphan every return path signed with the first key.
+    let written = std::fs::read(f.ring_path()).unwrap();
+    assert!(!init().status.success(), "init replaced an existing ring");
+    assert_eq!(std::fs::read(f.ring_path()).unwrap(), written);
+}
