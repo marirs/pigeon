@@ -254,7 +254,8 @@ pub struct Submission {
     #[serde(default = "yes")]
     pub require_starttls: bool,
 
-    /// Messages one application may submit per hour. Zero disables the limit.
+    /// Messages one application may submit per hour, counting one for each
+    /// recipient. Zero disables the limit.
     ///
     /// Per principal rather than per connection: the credential is the thing
     /// that gets compromised, and a limit on connections is one a compromised

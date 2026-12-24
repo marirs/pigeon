@@ -367,6 +367,13 @@ enum SrsVerb {
     Rotate,
 }
 
+/// A setting with two positions.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum DomainVerb {
     /// Add a domain.
@@ -392,6 +399,12 @@ enum DomainVerb {
     /// and a message signed only with a key the receiver cannot verify has no
     /// usable signature at all.
     Ed25519 { domain: String },
+    /// Allow or stop sending as this domain through port 587.
+    Outbound {
+        domain: String,
+        #[arg(value_enum)]
+        state: Switch,
+    },
     /// Set where this domain's mail goes by default.
     Forward { domain: String, address: String },
     /// Send this domain's outbound mail through an upstream relay.
@@ -1238,6 +1251,23 @@ fn domain(cli: &Cli, verb: &DomainVerb) -> anyhow::Result<u8> {
             Ok(exit::OK)
         }
 
+        DomainVerb::Outbound { domain, state } => {
+            let on = *state == Switch::On;
+            let mut conn = open_write(cli)?;
+            apply(cli, &mut conn, |tx| {
+                repo::set_outbound_enabled(tx, domain, on)
+            })?;
+            let name = domain.to_ascii_lowercase();
+            if cli.json {
+                json::ok(serde_json::json!({ "domain": name, "outbound_enabled": on }));
+            } else if on {
+                println!("Applications granted an address on {name} may send as it.");
+            } else {
+                println!("Nothing may send as {name}. Its inbound mail is unchanged.");
+            }
+            note_reload(cli);
+            Ok(exit::OK)
+        }
         DomainVerb::Enable { domain } => set_enabled(cli, domain, true),
         DomainVerb::Disable { domain } => set_enabled(cli, domain, false),
     }

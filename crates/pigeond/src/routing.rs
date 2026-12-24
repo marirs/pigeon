@@ -73,11 +73,12 @@ pub fn onward(snapshot: &Snapshot, address: &str) -> Result<Vec<String>, Refusal
 }
 
 impl Plan {
-    /// Record where a returned bounce goes, under the domain it was sent to.
+    /// Record a decision made elsewhere, grouped under `domain`.
     ///
-    /// Reversing the return path is the decision, so there is no rule to
-    /// consult for the address itself.
-    pub fn returned(&mut self, address: &str, domain: &str, destinations: Vec<String>) {
+    /// For recipients that are not addresses this host routes: a return path,
+    /// where reversing it is the decision, and anywhere a submitted message is
+    /// addressed.
+    pub fn record(&mut self, address: &str, domain: &str, destinations: Vec<String>) {
         if Address::parse(address).is_ok_and(|parsed| self.lookup(&parsed).is_none()) {
             self.decided.push((
                 address.to_string(),
@@ -221,12 +222,6 @@ impl Group {
     ///
     /// Every original recipient is kept on the merged row, so a failure is
     /// reported against each address the sender actually wrote.
-    /// The same, for the submission path, which builds a group directly from
-    /// the recipients an authenticated client named.
-    pub fn add_destination_public(&mut self, address: &str, from: usize) {
-        self.add_destination(address, from)
-    }
-
     fn add_destination(&mut self, address: &str, from: usize) {
         let parsed = Address::parse(address).ok();
 

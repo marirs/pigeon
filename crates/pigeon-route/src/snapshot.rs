@@ -498,6 +498,14 @@ impl Snapshot {
         self.domains.get(folded.as_str()).map(|d| &d.forwarding)
     }
 
+    /// Whether mail may be sent as this domain, and whether it is served at all.
+    ///
+    /// `None` for a domain this table does not carry.
+    pub fn gate(&self, domain: &str) -> Option<DomainGate> {
+        let folded = fold::domain(domain)?;
+        self.domains.get(folded.as_str()).map(|d| d.gate)
+    }
+
     pub fn resolve(&self, address: &Address<'_>) -> Decision<'_> {
         let Some(folded_domain) = fold::domain(address.domain()) else {
             return Decision::UnknownDomain;

@@ -1015,7 +1015,7 @@ impl SpoolSink {
             Ok(destinations) => {
                 transaction
                     .plan
-                    .returned(address, runtime.srs.domain(), destinations);
+                    .record(address, runtime.srs.domain(), destinations);
                 Recipient::Accept
             }
             Err(routing::Refusal::NoSuchUser) => Recipient::Reject,
@@ -1847,6 +1847,8 @@ async fn run() -> io::Result<()> {
                 counter: Arc::new(AtomicU64::new(0)),
                 boot: std::process::id(),
                 limits: Arc::new(submission::Limits::new(s.messages_per_hour, s.burst)),
+                disk: Arc::clone(&sink.disk),
+                password_checks: Arc::new(Semaphore::new(submission::MAX_PASSWORD_CHECKS)),
             };
 
             let config = ServerConfig {
@@ -2436,6 +2438,182 @@ mod tests {
         let forget = |now| pigeon_spool::return_path::forget_expired(&conn, window, now).unwrap();
         assert_eq!(forget(unix_now()), 0, "a live return path was forgotten");
         assert_eq!(forget(late), 1);
+    }
+
+    /// Port 587 for `example.com`, with one application granted
+    /// `alice@example.com`. Returns the sink, the database and the principal as
+    /// the session carries it.
+    fn submission_fixture(
+        dir: &Path,
+        outbound_enabled: bool,
+    ) -> (submission::SubmissionSink, PathBuf, String) {
+        let mut domain = test_domain("example.com", "mailbox@provider.example");
+        domain.gate.outbound_enabled = outbound_enabled;
+        let (inbound, db) = queued_sink_for(dir, vec![domain.clone()]);
+
+        let conn = pigeon_db::open(&db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO domain(id, name, status, created_at, updated_at)
+                  VALUES(1, 'example.com', 'active', 1, 1);
+             INSERT INTO sender_identity(domain_id, local, created_at) VALUES(1, 'alice', 1);
+             INSERT INTO principal(id, name, username, password_hash, created_at)
+                  VALUES(7, 'laptop', 'pg_laptop', 'unused', 1);
+             INSERT INTO principal_grant(principal_id, domain_id, local, created_at)
+                  VALUES(7, 1, 'alice', 1);",
+        )
+        .unwrap();
+
+        let sink = submission::SubmissionSink {
+            spool: inbound.spool.clone(),
+            queue: inbound.queue.clone(),
+            auth: auth_for(vec![domain], true),
+            counter: Arc::new(AtomicU64::new(0)),
+            boot: 1,
+            limits: Arc::new(submission::Limits::new(0, 0)),
+            disk: Arc::clone(&inbound.disk),
+            password_checks: Arc::new(Semaphore::new(submission::MAX_PASSWORD_CHECKS)),
+        };
+        (sink, db, "7:pg_laptop".into())
+    }
+
+    /// Submit one message: `asked` is every `RCPT TO`, `held` the ones the
+    /// session kept.
+    async fn submit_as(
+        sink: &submission::SubmissionSink,
+        principal: &str,
+        header: &str,
+        asked: &[&str],
+        held: &[&str],
+    ) -> Result<String, DataError> {
+        let peer: SocketAddr = "192.0.2.10:2525".parse().unwrap();
+        let mut txn = sink.begin(peer, "alice@example.com", Some(principal));
+        for recipient in asked {
+            let answer = sink.accepts_recipient(&mut txn, recipient, &[]).await;
+            assert_eq!(answer, Recipient::Accept, "{recipient}");
+        }
+        let message = Message {
+            envelope: Envelope {
+                sender: "alice@example.com".into(),
+                recipients: held.iter().map(ToString::to_string).collect(),
+            },
+            peer: peer.ip(),
+            helo: "laptop".into(),
+            received: "Received: from laptop\r\n".into(),
+            body: format!("{header}\r\nSubject: hi\r\n\r\nbody\r\n").into_bytes(),
+        };
+        sink.deliver(txn, message).await
+    }
+
+    fn queued_destinations(db: &Path) -> Vec<String> {
+        let conn = pigeon_db::open(db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT destination FROM delivery ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[tokio::test]
+    async fn a_submission_is_signed_and_goes_only_to_acknowledged_recipients() {
+        let tmp = TempDir::new("submit");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), true);
+
+        // The third was refused by the session's recipient cap, and the last
+        // one is an alias on a domain carried here.
+        let asked = ["bob@far.example", "eve@far.example", "hello@example.com"];
+        let held = ["bob@far.example", "hello@example.com"];
+        let id = submit_as(&sink, &laptop, "From: <alice@example.com>", &asked, &held)
+            .await
+            .expect("a granted submission was refused");
+
+        assert_eq!(
+            queued_destinations(&db),
+            ["bob@far.example", "mailbox@provider.example"]
+        );
+        let sent = std::fs::read_to_string(tmp.path().join(format!("{id}.eml"))).unwrap();
+        assert!(sent.starts_with("DKIM-Signature:"), "not signed:\n{sent}");
+        assert!(sent.contains("d=example.com"), "{sent}");
+        for foreign in ["Authentication-Results:", "ARC-Seal:"] {
+            assert!(!sent.contains(foreign), "{foreign} on originated mail");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_submission_needs_a_grant_an_author_and_a_domain_that_may_send() {
+        let to = ["bob@far.example"];
+        let refused = |result: Result<String, DataError>, why: &str| {
+            assert!(
+                matches!(result, Err(DataError::Rejected)),
+                "{why}: {result:?}"
+            );
+        };
+
+        let tmp = TempDir::new("submit-refused");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), true);
+        for header in [
+            "From: ceo@example.com",
+            "FROM: ceo@example.com",
+            "From: \"CEO, Example\" <ceo@example.com>",
+            "From: alice@example.com\r\nSender: ceo@example.com",
+            // A bare CR hides the second header until line endings are fixed.
+            "X: y\rFrom: ceo@example.com",
+            "To: bob@far.example",
+        ] {
+            refused(submit_as(&sink, &laptop, header, &to, &to).await, header);
+        }
+
+        // Disabled while its connection is open.
+        pigeon_db::open(&db)
+            .unwrap()
+            .execute("UPDATE principal SET enabled = 0", [])
+            .unwrap();
+        let ours = "From: alice@example.com";
+        refused(submit_as(&sink, &laptop, ours, &to, &to).await, "disabled");
+        assert!(queued_destinations(&db).is_empty());
+
+        let tmp = TempDir::new("submit-off");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), false);
+        refused(
+            submit_as(&sink, &laptop, ours, &to, &to).await,
+            "sending is off",
+        );
+        assert!(queued_destinations(&db).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_submission_is_reported_to_whoever_sent_it() {
+        // To the address itself, through the routing rules when it is on a
+        // domain carried here: that domain's mail exchanger is this machine.
+        let tmp = TempDir::new("submit-report");
+        let (sink, db, laptop) = submission_fixture(tmp.path(), true);
+        let to = ["bob@far.example"];
+        submit_as(&sink, &laptop, "From: alice@example.com", &to, &to)
+            .await
+            .unwrap();
+        pigeon_db::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE delivery SET state = 'failed', terminal_at = 1, next_attempt_at = NULL,
+                                     last_code = 550, last_response = 'no such user',
+                                     notification = 'owed'",
+                [],
+            )
+            .unwrap();
+
+        let runtime = sink.auth.runtime.pin();
+        let reports = notify::run_once(
+            &sink.queue,
+            &sink.spool,
+            &runtime,
+            "pigeon.test",
+            unix_now(),
+        )
+        .await;
+        assert_eq!(reports, 1);
+        assert_eq!(
+            queued_destinations(&db),
+            ["bob@far.example", "mailbox@provider.example"]
+        );
     }
 
     // ------------------------------------------------------ the delivery loop

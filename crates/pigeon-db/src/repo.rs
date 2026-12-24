@@ -347,6 +347,19 @@ pub fn set_inbound_enabled(conn: &Connection, name: &str, enabled: bool) -> Resu
     Ok(())
 }
 
+/// Allow or stop sending as a domain.
+///
+/// Off until an operator turns it on, and apart from inbound: carrying a
+/// domain's aliases confers no authority to write as it.
+pub fn set_outbound_enabled(conn: &Connection, name: &str, enabled: bool) -> Result<(), DbError> {
+    let id = domain_id(conn, name)?;
+    conn.execute(
+        "UPDATE domain SET outbound_enabled = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, i64::from(enabled), now()],
+    )?;
+    Ok(())
+}
+
 pub fn set_plus_addressing(conn: &Connection, name: &str, on: bool) -> Result<(), DbError> {
     let id = domain_id(conn, name)?;
     conn.execute(
@@ -834,7 +847,9 @@ pub fn grants_for(conn: &Connection, principal: &str) -> Result<Vec<String>, DbE
 
 /// Whether this principal may use this envelope sender.
 ///
-/// The check the submission path turns on. Case: the domain folds and the local
+/// The check the submission path turns on. A disabled application may send as
+/// nobody, including over a connection it authenticated before being disabled.
+/// Case: the domain folds and the local
 /// part does not, matching every other address comparison in this project —
 /// `Bob@` and `bob@` are different mailboxes, and a grant for one is not a
 /// grant for the other.
@@ -847,7 +862,9 @@ pub fn may_send_as(conn: &Connection, principal_id: i64, address: &str) -> Resul
         "SELECT count(*)
            FROM principal_grant g
            JOIN domain d ON d.id = g.domain_id
+           JOIN principal p ON p.id = g.principal_id
           WHERE g.principal_id = ?1
+            AND p.enabled = 1
             AND d.name = ?2
             AND (g.local IS NULL OR g.local = ?3)",
         params![principal_id, domain.to_ascii_lowercase(), local],
