@@ -7,6 +7,7 @@ For the maintainer. Pushing a version tag builds the files, signs their checksum
 The key signs `SHA256SUMS` in every release, and a tag without it stops in the first job.
 
 ```bash
+mkdir -p -m 700 ~/.minisign
 minisign -G -W -p packaging/minisign.pub -s ~/.minisign/pigeon.key
 gh secret set MINISIGN_KEY --repo marirs/pigeon < ~/.minisign/pigeon.key
 ```
