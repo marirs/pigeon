@@ -2,7 +2,7 @@
 
 What changed in each version, for the people who run Pigeon. [VERSIONING.md](docs/VERSIONING.md) says what a version number promises.
 
-## 0.1.0 (not released)
+## 0.1.0
 
 The first version. Pigeon receives mail for your domains and forwards it to mailboxes you have elsewhere, and sends mail as those domains for applications you allow.
 

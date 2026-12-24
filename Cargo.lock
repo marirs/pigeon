@@ -1350,14 +1350,14 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pigeon-alert"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pigeon-types",
 ]
 
 [[package]]
 name = "pigeon-auth"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "getrandom 0.3.4",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-config"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pigeon-types",
  "serde",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-db"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pigeon-types",
  "rusqlite",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-dns"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "hickory-resolver",
  "pigeon-types",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-route"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pigeon-db",
  "pigeon-types",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-smtp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pigeon-dns",
  "pigeon-testkit",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-spool"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "pigeon-db",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-testkit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "mail-auth",
  "pigeon-auth",
@@ -1481,11 +1481,11 @@ dependencies = [
 
 [[package]]
 name = "pigeon-types"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pigeond"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
