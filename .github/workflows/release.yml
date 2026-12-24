@@ -55,8 +55,8 @@ jobs:
       - name: Build
         run: |
           docker run --rm -v "$PWD:/src" -w /src \
-            -e RUSTUP_TOOLCHAIN=1.88.0 -e CARGO_TARGET_DIR=/src/target/portable \
-            rust:1.88.0-bullseye \
+            -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_TARGET_DIR=/src/target/portable \
+            rust:1.89.0-bullseye \
             cargo build --release --locked --bin pigeond --bin pigeon
 
       - name: Check what the binaries need

@@ -159,14 +159,14 @@ jobs:
     # override below the job silently ran on current stable and could not fail,
     # which made it decorative.
     env:
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
       - name: Confirm the pinned toolchain is actually in use
         run: |
           rustc --version
-          rustc --version | grep -q '1\.88\.0' || {
-            echo "::error::MSRV job is not running on 1.88.0"; exit 1; }
+          rustc --version | grep -q '1\.89\.0' || {
+            echo "::error::MSRV job is not running on 1.89.0"; exit 1; }
       - run: cargo check --workspace --all-features

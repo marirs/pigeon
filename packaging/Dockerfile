@@ -4,7 +4,7 @@
 # with a toolchain inside it is a mail server that can build whatever an
 # attacker uploads.
 
-FROM rust:1.88-bookworm AS build
+FROM rust:1.89-bookworm AS build
 WORKDIR /src
 
 # Dependencies first, so a change to the source does not rebuild the world.

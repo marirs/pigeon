@@ -76,7 +76,7 @@ What Pigeon is built and tested against.
 
 | | Supported | Notes |
 |---|---|---|
-| **Rust** | 1.88 (MSRV) and later | pinned by `hickory-resolver`; raising it is a minor version |
+| **Rust** | 1.89 (MSRV) and later | set by `rusqlite`; raising it is a minor version |
 | **Edition** | 2024 | |
 | **Linux** | x86-64, aarch64 | what CI runs; the packaged systemd unit targets this |
 | **macOS** | development only | it builds and the tests pass; nothing about it is deployed or measured |
@@ -87,7 +87,7 @@ What Pigeon is built and tested against.
 | **SMTP** | RFC 5321, 5322, 3207, 4954 | plus DKIM 6376, ARC 8617, SPF 7208, DMARC 7489, DSN 3464, SRS |
 
 The MSRV is a floor rather than a target: Pigeon is built with current stable,
-and 1.88 is what the dependency graph currently requires.
+and 1.89 is what the dependency graph currently requires.
 
 ---
 

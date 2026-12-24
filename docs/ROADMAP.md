@@ -80,7 +80,7 @@ The peer found two bugs on first use:
 
 Deviations worth carrying forward:
 
-- **MSRV is 1.88**, set by `hickory-resolver` 0.26 rather than by choice.
+- **The MSRV was 1.88**, set by `hickory-resolver` 0.26 rather than by choice. `rusqlite` 0.41, which carries a fix for a SQLite vulnerability, raised it to 1.89.
 - **A twelfth crate, `pigeon-alert`**, arrived early; its design is in `ALERTING.md` and its implementation belongs to Milestone 5.
 - **`DataReader` buffers the whole body in memory.** At the 50 MB ceiling that is 50 MB per concurrent connection — a denial of service, not a tuning question. Milestone 3 must make it write through to the spool.
 - **The resolver classified errors by matching their text**, because hickory's error kinds looked like an unstable surface. That was wrong in a way that lost mail: NXDOMAIN and NODATA share both the variant and the `Display` string, so a domain with an A record and no MX was refused permanently and the implicit-MX fallback became dead code. Classification now reads `response_code` off the error kind. See finding 13.

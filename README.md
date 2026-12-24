@@ -56,7 +56,7 @@ These steps take a new Debian or Ubuntu server to forwarding mail. Replace `mx.e
 
 ### 1. Build and install
 
-With [Rust](https://rustup.rs) 1.88 or later:
+With [Rust](https://rustup.rs) 1.89 or later:
 
 ```bash
 sudo apt-get install -y build-essential ca-certificates git

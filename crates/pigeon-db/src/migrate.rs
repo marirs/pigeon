@@ -320,8 +320,12 @@ fn back_up(conn: &Connection, db_path: &Path, from: u32) -> Result<PathBuf, DbEr
         // SQLite's Backup API, not a file copy: a copy taken while a WAL exists
         // is not a consistent database, and the failure shows up as corruption
         // at the moment it is needed.
-        conn.backup(rusqlite::MAIN_DB, &path, None)
-            .map_err(DbError::Sqlite)?;
+        conn.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .map_err(DbError::Sqlite)?;
 
         // fsync the file and its directory. An unflushed backup is indistinguishable
         // from a real one until the power goes out, which is one of the times it
