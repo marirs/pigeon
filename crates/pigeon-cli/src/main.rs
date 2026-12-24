@@ -2812,6 +2812,7 @@ fn import_cmd(cli: &Cli, verb: &ImportVerb) -> anyhow::Result<u8> {
             "aliases_unchanged": applied.unchanged,
             "catchalls_set": applied.catchalls_set,
             "keys_generated": applied.keys_generated,
+            "keys_reused": applied.keys_reused,
             "conflicts": [],
         }));
     } else {
@@ -2829,6 +2830,9 @@ fn import_cmd(cli: &Cli, verb: &ImportVerb) -> anyhow::Result<u8> {
             println!("  {} catch-all(s) set", applied.catchalls_set);
         }
         println!("  {} DKIM key(s) generated", applied.keys_generated);
+        if applied.keys_reused > 0 {
+            println!("  {} DKIM key(s) found and used", applied.keys_reused);
+        }
     }
 
     note_reload(cli);
@@ -2905,6 +2909,7 @@ fn dry_run(
             "aliases_unchanged": prepared.unchanged,
             "catchalls_set": prepared.catchalls_to_set(),
             "keys_generated": 0,
+            "keys_reused": 0,
             "conflicts": [],
         }));
     } else {

@@ -753,3 +753,64 @@ fn a_dry_run_counts_only_the_aliases_it_would_create() {
     assert_eq!(v["aliases_unchanged"], 2, "{v}");
     assert_eq!(v["catchalls_set"], 1, "{v}");
 }
+
+#[test]
+fn an_export_makes_a_second_node_that_routes_and_signs_the_same() {
+    let first = Fixture::new("export-first");
+    for args in [
+        &["domain", "add", "example.com", "--to", "me@mailbox.example"][..],
+        &["alias", "add", "example.com", "hello"],
+        &[
+            "alias",
+            "add",
+            "example.com",
+            "pair",
+            "--to",
+            "a@one.example,b@two.example",
+        ],
+        &["alias", "add", "example.com", "old", "--reject"],
+        &[
+            "domain",
+            "add",
+            "second.example",
+            "--to",
+            "me@mailbox.example",
+        ],
+        &["catchall", "add", "second.example"],
+    ] {
+        let (ok, _, err) = first.run(args);
+        assert!(ok, "{args:?}: {err}");
+    }
+    let export = first.dir.join("routing.csv");
+    let (ok, _, err) = first.run(&["config", "export", export.to_str().unwrap()]);
+    assert!(ok, "{err}");
+
+    let checksum = |node: &Fixture| node.run(&["config", "checksum"]).1;
+    let import = [
+        "import",
+        "csv",
+        export.to_str().unwrap(),
+        "--replace",
+        "--yes",
+    ];
+
+    // Without the first node's keys the routing matches and the signatures do
+    // not, which the checksum has to show.
+    let without_keys = Fixture::new("export-no-keys");
+    let (ok, _, err) = without_keys.run(&import);
+    assert!(ok, "{err}");
+    assert_ne!(checksum(&first), checksum(&without_keys));
+
+    let second = Fixture::new("export-second");
+    for key in std::fs::read_dir(first.keys()).unwrap() {
+        let key = key.unwrap();
+        std::fs::copy(key.path(), second.keys().join(key.file_name())).unwrap();
+    }
+    let (ok, out, err) = second.run(&import);
+    assert!(ok, "{err}");
+    assert!(out.contains("2 DKIM key(s) found and used"), "{out}");
+    assert_eq!(checksum(&first), checksum(&second));
+
+    let (ok, _, _) = second.run(&["route", "inbound", "nobody@example.com"]);
+    assert!(!ok, "the domain default became a catch-all");
+}
