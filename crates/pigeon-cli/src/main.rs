@@ -722,7 +722,8 @@ fn run(cli: &Cli) -> anyhow::Result<u8> {
             Some(DomainsVerb::Check) => {
                 let conn = open_read(cli)?;
                 let config = config_for_checks(cli)?;
-                check::all(&conn, &config, cli.json)
+                let open = || open_write(cli);
+                check::all(&conn, &config, cli.json, activation(cli, &open))
             }
         },
         Command::Alias { verb } => match verb {
@@ -1012,8 +1013,8 @@ fn domain(cli: &Cli, verb: &DomainVerb) -> anyhow::Result<u8> {
                 );
 
                 println!(
-                    "{name} will not carry mail until DNS validation moves it to ACTIVE, \
-                     which is Milestone 5."
+                    "{name} accepts no mail until its DNS points here. Publish its MX record\n\
+                     too, then run:  pigeon domain check {name}"
                 );
             }
             print_reports(cli, &outcome.reports);
@@ -1153,7 +1154,8 @@ fn domain(cli: &Cli, verb: &DomainVerb) -> anyhow::Result<u8> {
         DomainVerb::Check { domain } => {
             let conn = open_read(cli)?;
             let config = config_for_checks(cli)?;
-            check::one(&conn, &config, domain, cli.json)
+            let open = || open_write(cli);
+            check::one(&conn, &config, domain, cli.json, activation(cli, &open))
         }
 
         DomainVerb::Ed25519 { domain } => {
@@ -2047,6 +2049,14 @@ fn srs_ring_path(cli: &Cli) -> anyhow::Result<PathBuf> {
              rotating the wrong path writes a ring the daemon will never load."
         ),
     }
+}
+
+/// A check puts ready domains live, unless this is a dry run.
+fn activation<'a>(
+    cli: &Cli,
+    open: &'a dyn Fn() -> anyhow::Result<rusqlite::Connection>,
+) -> Option<check::OpenForWriting<'a>> {
+    (!cli.dry_run).then_some(open)
 }
 
 /// The configuration the DNS checks need: this host's name, and nothing else.

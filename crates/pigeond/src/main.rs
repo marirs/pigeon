@@ -2086,10 +2086,10 @@ mod tests {
     /// A dependency for this would be three lines of `Cargo.toml` and a new
     /// entry in the reviewed dependency set, for something the standard
     /// library already does.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let unique = format!(
                 "pigeond-test-{tag}-{}-{}",
@@ -2101,7 +2101,7 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }

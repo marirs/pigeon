@@ -96,6 +96,12 @@ pub struct Report {
     /// because "we could not tell" is not a result, and a caller that gated a
     /// domain on it would be gating on a resolver hiccup.
     pub unknown: Vec<String>,
+    /// Whether the MX check ran to completion and found this host.
+    ///
+    /// Positive evidence, kept apart from the absence of a `Fatal`: a resolver
+    /// that never answered also produces no `Fatal`, and that is enough to
+    /// leave a working domain alone but not enough to put a new one live.
+    pub mail_exchange_confirmed: bool,
 }
 
 impl Report {
@@ -104,6 +110,14 @@ impl Report {
     /// Only `Fatal` gates, and only a check that actually ran can be `Fatal`.
     pub fn passes(&self) -> bool {
         !self.findings.iter().any(|f| f.severity == Severity::Fatal)
+    }
+
+    /// Whether a domain that has never carried mail may start.
+    ///
+    /// Stricter than [`Report::passes`], which gives an unanswered check the
+    /// benefit of the doubt.
+    pub fn may_go_live(&self) -> bool {
+        self.passes() && self.mail_exchange_confirmed
     }
 
     pub fn worst(&self) -> Option<Severity> {
@@ -313,6 +327,7 @@ async fn check_mx(resolver: &SystemResolver, domain: &str, expected: &Expected, 
             format!("{ours} publishes no A or AAAA record, so nothing can connect to it"),
         )),
         Ok(addrs) => {
+            out.mail_exchange_confirmed = true;
             // Not fatal when they disagree: this host may sit behind NAT or a
             // load balancer, and the address the world sees is legitimately not
             // one the machine can see. Worth saying, because it is also what a
@@ -567,8 +582,10 @@ mod tests {
             domain: "example.com".into(),
             findings: Vec::new(),
             unknown: vec!["mx: resolver failed".into()],
+            mail_exchange_confirmed: false,
         };
         assert!(r.passes(), "an unrunnable check gated a domain");
+        assert!(!r.may_go_live(), "an unrunnable check put a domain live");
         assert_eq!(r.worst(), None);
     }
 

@@ -143,13 +143,6 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
     let mut reports = Vec::with_capacity(domains.len());
 
     for domain in &domains {
-        // Only domains that have been onboarded. One still in `new` or
-        // `pending_dns` is being set up by an operator who is watching, and
-        // gating it would be reporting a fault they already know about.
-        if domain.status != "active" && domain.status != "error" {
-            continue;
-        }
-
         let expected = Expected {
             hostname: config.hostname.clone(),
             addresses: config.addresses.clone(),
@@ -170,6 +163,15 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
 
         let report =
             pigeon_dns::validate::check(config.resolver.as_ref(), &domain.name, &expected).await;
+
+        // A domain still being set up is put live when its records are ready,
+        // and is otherwise left out of the results: an alert that it does not
+        // pass yet would report a fault its operator already knows about.
+        if domain.status != "active" && domain.status != "error" {
+            activate_when_ready(&conn, &report);
+            continue;
+        }
+
         results.push((domain.name.clone(), report.passes()));
         reports.push(report);
     }
@@ -218,6 +220,26 @@ async fn cycle<R: MxLookup>(config: &HealthConfig<R>, tracker: &mut Tracker) {
             // a failure domain with what it monitors. Logged loudly because the
             // silence otherwise looks exactly like health.
             tracing::error!(domain = %alert.domain, error = %e, "could not send an alert");
+        }
+    }
+}
+
+/// Put a newly added domain live once its DNS is confirmed to point here.
+///
+/// Returns whether the domain went live.
+fn activate_when_ready(conn: &rusqlite::Connection, report: &Report) -> bool {
+    if !report.may_go_live() {
+        return false;
+    }
+    match pigeon_db::repo::activate_domain(conn, &report.domain) {
+        Ok(true) => {
+            tracing::info!(domain = %report.domain, "domain is live; accepting mail");
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::error!(domain = %report.domain, error = %e, "cannot put a domain live");
+            false
         }
     }
 }
@@ -354,7 +376,7 @@ mod tests {
                 detail: "example.com publishes no MX record".into(),
                 fix: Some("example.com. IN MX 10 mx.pigeon.test.".into()),
             }],
-            unknown: Vec::new(),
+            ..Report::default()
         };
 
         let body = render(
@@ -372,6 +394,39 @@ mod tests {
         );
         // Marked so mailing lists and vacation responders leave it alone.
         assert!(body.contains("Auto-Submitted: auto-generated"));
+    }
+
+    #[test]
+    fn a_new_domain_goes_live_only_on_a_confirmed_mail_exchange() {
+        let dir = crate::tests::TempDir::new("health-activate");
+        let path = dir.path().join("pigeon.db");
+        let mut conn = pigeon_db::open(&path).unwrap();
+        pigeon_db::migrate(&mut conn, &path).unwrap();
+        pigeon_db::repo::add_domain(&conn, "example.com", None).unwrap();
+        let status = |conn: &rusqlite::Connection| {
+            pigeon_db::repo::list_domains(conn).unwrap()[0]
+                .status
+                .clone()
+        };
+
+        // The resolver never answered: no fatal finding, and no evidence.
+        let unanswered = Report {
+            domain: "example.com".into(),
+            unknown: vec!["mx: timed out".into()],
+            ..Report::default()
+        };
+        assert!(unanswered.passes());
+        assert!(!activate_when_ready(&conn, &unanswered));
+        assert_eq!(status(&conn), "new");
+
+        let confirmed = Report {
+            domain: "example.com".into(),
+            mail_exchange_confirmed: true,
+            ..Report::default()
+        };
+        assert!(activate_when_ready(&conn, &confirmed));
+        assert_eq!(status(&conn), "active");
+        assert!(!activate_when_ready(&conn, &confirmed), "went live twice");
     }
 
     #[test]

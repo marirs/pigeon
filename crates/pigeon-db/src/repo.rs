@@ -372,9 +372,8 @@ pub struct DomainSummary {
 ///
 /// Only these two transitions, and only from each other or from `active`: the
 /// health worker's job is to take a domain out of service when its records
-/// regress and put it back when they return. It has no business promoting a
-/// domain that has never been onboarded — that is `pigeon domain add`'s path
-/// through `new` and `pending_dns`, where an operator is watching.
+/// regress and put it back when they return. A domain that has never carried
+/// mail goes live through [`activate_domain`], which asks for more evidence.
 ///
 /// Returns whether anything changed, which is what decides if an alert is a
 /// transition or a repetition.
@@ -384,6 +383,23 @@ pub fn set_domain_health(conn: &Connection, domain: &str, healthy: bool) -> Resu
         "UPDATE domain SET status = ?1
           WHERE name = ?2 AND status <> ?1 AND status IN ('active', 'error')",
         rusqlite::params![want, domain.to_ascii_lowercase()],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Put a domain live for the first time, once its DNS points here.
+///
+/// Only from the states before `active`: a domain in `error` was taken out of
+/// service by the health worker and returns through [`set_domain_health`].
+/// Callers check `Report::may_go_live` first, because a check that could not
+/// run is no evidence that the domain is ready.
+///
+/// Returns whether anything changed.
+pub fn activate_domain(conn: &Connection, domain: &str) -> Result<bool, DbError> {
+    let changed = conn.execute(
+        "UPDATE domain SET status = 'active', updated_at = ?2
+          WHERE name = ?1 AND status IN ('new', 'pending_dns', 'ready')",
+        params![domain.to_ascii_lowercase(), now()],
     )?;
     Ok(changed > 0)
 }
