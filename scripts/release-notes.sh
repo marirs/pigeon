@@ -3,15 +3,11 @@
 # Print the text of a GitHub release: the version's section of CHANGELOG.md, and
 # how to check the files.
 #
-# usage: release-notes.sh <version> <signed|unsigned>
-#
-# The signature is described only when there is one. A page that tells people to
-# check a signature that was never made teaches them to skip the check.
+# usage: release-notes.sh <version>
 
 set -euo pipefail
 
-version="${1:?usage: release-notes.sh <version> <signed|unsigned>}"
-signing="${2:?usage: release-notes.sh <version> <signed|unsigned>}"
+version="${1:?usage: release-notes.sh <version>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
 section="$(awk -v heading="## $version" '
@@ -35,21 +31,13 @@ cat <<'NOTES'
 ## Checking the files
 
 ```sh
+minisign -Vm SHA256SUMS -p minisign.pub
 sha256sum -c SHA256SUMS --ignore-missing
 gh attestation verify pigeon-*.tar.gz --repo marirs/pigeon
 ```
 
-The first shows that a file arrived whole. The second shows that this
-repository's release workflow built it.
+The first shows that the checksums are the ones the maintainer's key signed.
+Compare `minisign.pub` with `packaging/minisign.pub` in the repository. The second
+shows that a file arrived whole, and the third that this repository's release
+workflow built it.
 NOTES
-
-if [ "$signing" = signed ]; then
-    cat <<'NOTES'
-
-The checksums are signed too, with the key in `packaging/minisign.pub`:
-
-```sh
-minisign -Vm SHA256SUMS -p minisign.pub
-```
-NOTES
-fi

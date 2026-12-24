@@ -81,7 +81,7 @@ What Pigeon is built and tested against.
 | **Linux** | x86-64, aarch64 | what CI runs; the packaged systemd unit targets this |
 | **macOS** | development only | it builds and the tests pass; nothing about it is deployed or measured |
 | **Windows** | no | privilege dropping, `statvfs` and the unit file are all POSIX |
-| **Release binaries** | glibc 2.31 and later | Debian 11, Ubuntu 20.04, RHEL 9 |
+| **Release binaries** | glibc 2.31 and later | Debian 11, Ubuntu 20.04, RHEL 9; [how one is made](RELEASING.md) |
 | **SQLite** | bundled | compiled from vendored source, so there is no system version to skew |
 | **TLS** | rustls with `ring` | OpenSSL, native-tls and `aws-lc-rs` are refused by `deny.toml` |
 | **SMTP** | RFC 5321, 5322, 3207, 4954 | plus DKIM 6376, ARC 8617, SPF 7208, DMARC 7489, DSN 3464, SRS |

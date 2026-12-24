@@ -24,7 +24,23 @@ jobs:
             echo "::error::the tag says $version and Cargo.toml says $crates"
             exit 1
           fi
-          scripts/release-notes.sh "$version" unsigned > /dev/null
+          scripts/release-notes.sh "$version" > /dev/null
+
+      # Every release is signed. Found here, a missing key costs seconds and not
+      # a finished build. docs/RELEASING.md says how to make one.
+      - name: The signing key is in place
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MINISIGN_KEY" ]; then
+            echo "::error::the MINISIGN_KEY secret is not set"
+            exit 1
+          fi
+          if [ ! -f packaging/minisign.pub ]; then
+            echo "::error::packaging/minisign.pub is missing"
+            exit 1
+          fi
 
   build:
     needs: check
@@ -101,10 +117,6 @@ jobs:
       # Both for the build attestation.
       id-token: write
       attestations: write
-    env:
-      # On the job, not the step: a step's own `env` is not visible to its `if`,
-      # which would skip signing without saying so.
-      MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -123,9 +135,11 @@ jobs:
           subject-path: dist/*.tar.gz
 
       # The key has no password (`minisign -G -W`), because nobody is there to
-      # type one. The public half is packaging/minisign.pub.
+      # type one. Checking against the public half in the repository catches a
+      # secret and a public key that are not a pair.
       - name: Sign the checksums
-        if: ${{ env.MINISIGN_KEY != '' }}
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y minisign
@@ -137,10 +151,7 @@ jobs:
           minisign -V -p dist/minisign.pub -m dist/SHA256SUMS
 
       - name: Write the release text
-        run: |
-          signing=unsigned
-          if [ -f dist/SHA256SUMS.minisig ]; then signing=signed; fi
-          scripts/release-notes.sh "${GITHUB_REF_NAME#v}" "$signing" > notes.md
+        run: scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
 
       - name: Release
         uses: softprops/action-gh-release@v3
