@@ -435,3 +435,17 @@ fn a_dry_run_reports_what_it_would_do_and_changes_nothing() {
         "a dry run changed the database"
     );
 }
+
+#[test]
+fn the_version_can_be_asked_for() {
+    // The release workflow and the acceptance record both depend on it.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pigeon"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("pigeon {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}

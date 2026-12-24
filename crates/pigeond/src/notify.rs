@@ -235,9 +235,19 @@ fn boundary(now: i64, message_id: i64) -> String {
 pub async fn release_bodies(queue: &Queue, spool: &Spool, now: i64) -> usize {
     let candidates: Vec<(i64, SpoolId)> = {
         let conn = queue.conn.lock().await;
-        let mut stmt = match conn
-            .prepare("SELECT id, spool_id FROM message WHERE body_deleted_at IS NULL LIMIT 200")
-        {
+        // The filter is `dsn::body_may_be_removed`'s, repeated here so that the
+        // limit counts bodies that can go. Without it, 200 messages waiting for
+        // one dead destination keep every later body on the disk.
+        let mut stmt = match conn.prepare(
+            "SELECT id, spool_id FROM message
+              WHERE body_deleted_at IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM delivery
+                     WHERE delivery.message_id = message.id
+                       AND (delivery.state NOT IN ('delivered','failed','expired')
+                            OR delivery.notification = 'owed'))
+              LIMIT 200",
+        ) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(error = %e, "cannot look for releasable bodies");

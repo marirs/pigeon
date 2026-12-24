@@ -125,6 +125,7 @@ mod exit {
 #[derive(Parser)]
 #[command(
     name = "pigeon",
+    version,
     about = "Self-hosted email forwarding.",
     long_about = None,
     disable_help_subcommand = true

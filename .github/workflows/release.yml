@@ -72,7 +72,10 @@ jobs:
               exit 1
             fi
           done
-          target/portable/release/pigeon --version
+          # Run them, and check that they say what the tag says.
+          version="${GITHUB_REF_NAME#v}"
+          [ "$(target/portable/release/pigeon --version)" = "pigeon $version" ]
+          [ "$(target/portable/release/pigeond --version)" = "pigeond $version" ]
 
       - name: Package
         run: |

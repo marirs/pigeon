@@ -1411,7 +1411,7 @@ impl SpoolSink {
 /// What an earlier run left behind.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SpoolSurvey {
-    /// Acknowledged messages that were never delivered.
+    /// Messages an earlier run accepted, still to be delivered or removed.
     messages: usize,
     /// Temporary files from a write that never completed.
     partials: usize,
@@ -1545,6 +1545,21 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> io::Result<()> {
+    // The only argument there is. Everything else comes from the file.
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--version" | "-V") => {
+            println!("pigeond {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some(other) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown argument {other:?}. Configuration comes from PIGEON_CONFIG."),
+            ));
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1688,18 +1703,15 @@ async fn run() -> io::Result<()> {
         budget: TOTAL_FORWARD_BUDGET,
     };
 
-    // Anything already in the spool was accepted by a previous run and never
-    // delivered. Nothing rescans it yet, so the least Pigeon can do is refuse
-    // to let it pass unnoticed — an operator who is never told has no way to
-    // discover it except by looking.
+    // Mail an earlier run accepted and did not deliver. The queue holds its rows
+    // and the workers carry on with it; this only says that it is there.
     match survey_spool(&sink_dir).await {
         Ok(s) => {
             if s.messages > 0 {
-                tracing::warn!(
-                    stranded = s.messages,
+                tracing::info!(
+                    messages = s.messages,
                     path = %sink_dir.display(),
-                    "spool is not empty: these messages were acknowledged but never delivered, \
-                     and nothing will retry them. Inspect and resend or remove them."
+                    "messages from an earlier run are in the spool; delivery continues"
                 );
             }
             if s.partials > 0 {
@@ -1809,6 +1821,15 @@ async fn run() -> io::Result<()> {
         ..Default::default()
     };
 
+    // Bound here and served further down: after the drop, port 587 would be out
+    // of reach.
+    let submission_listener = match started.config.config().smtp.submission.listen {
+        Some(addr) => Some(TcpListener::bind(addr).await.map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot bind {addr} for submission: {e}"))
+        })?),
+        None => None,
+    };
+
     // Both listeners are bound; nothing after this needs privilege. Dropping
     // here rather than earlier is the whole ordering: earlier and the bind
     // fails, later and there is a window where a message from a stranger is
@@ -1834,8 +1855,8 @@ async fn run() -> io::Result<()> {
     // it carries the recipient, submission asks whether the principal may use
     // the sender — and one sink answering both would be one place to get the
     // difference wrong.
-    let submission = match started.config.config().smtp.submission.listen {
-        Some(addr) => {
+    let submission = match submission_listener {
+        Some(listener) => {
             let s = &started.config.config().smtp.submission;
             let (Some(cert), Some(key)) = (&s.tls_certificate, &s.tls_private_key) else {
                 // Validation refuses this, so reaching it means the check was
@@ -1856,10 +1877,6 @@ async fn run() -> io::Result<()> {
                 private_key: key.clone(),
                 serving: serving.clone(),
             });
-
-            let listener = TcpListener::bind(addr).await.map_err(|e| {
-                io::Error::new(e.kind(), format!("cannot bind {addr} for submission: {e}"))
-            })?;
 
             let sink = submission::SubmissionSink {
                 spool: shared_spool.clone(),
@@ -1882,7 +1899,7 @@ async fn run() -> io::Result<()> {
                 ..Default::default()
             };
 
-            tracing::info!(%addr, "submission listening");
+            tracing::info!(addr = %listener.local_addr()?, "submission listening");
             Some(tokio::spawn(async move {
                 let _ = pigeon_smtp::serve(listener, config, sink).await;
             }))
@@ -3104,6 +3121,74 @@ mod tests {
         assert!(
             marked.is_some(),
             "the row was not marked, so a crash here would claim a body that may be gone"
+        );
+    }
+
+    /// Copy a row under new values for some columns, and return its id.
+    fn copy_row(conn: &rusqlite::Connection, table: &str, changed: &[(&str, String)]) -> i64 {
+        let columns: Vec<String> = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|column: &String| column != "id")
+            .collect();
+        let values: Vec<String> = columns
+            .iter()
+            .map(|column| {
+                changed
+                    .iter()
+                    .find(|(name, _)| name == column)
+                    .map_or_else(|| column.clone(), |(_, value)| value.clone())
+            })
+            .collect();
+        conn.execute(
+            &format!(
+                "INSERT INTO {table} ({}) SELECT {} FROM {table} ORDER BY id LIMIT 1",
+                columns.join(","),
+                values.join(",")
+            ),
+            [],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn a_backlog_does_not_keep_delivered_bodies_on_the_disk() {
+        let tmp = TempDir::new("release-backlog");
+        let (peer_addr, _t) = pigeon_testkit::Peer::accepting().spawn().await;
+        let (queue, deliverer) =
+            delivery_fixture(tmp.path(), peer_addr, &["a@example.net"], 1, true).await;
+        deliverer.stop();
+
+        {
+            let conn = queue.conn.lock().await;
+            conn.execute("UPDATE delivery SET state='queued', terminal_at=NULL", [])
+                .unwrap();
+            let mut newest = 0;
+            for n in 0..250 {
+                newest = copy_row(
+                    &conn,
+                    "message",
+                    &[("spool_id", format!("'{n:010}-0001-01'"))],
+                );
+                copy_row(&conn, "delivery", &[("message_id", newest.to_string())]);
+            }
+            conn.execute(
+                "UPDATE delivery SET state='delivered', terminal_at=1, next_attempt_at=NULL
+                  WHERE message_id = ?1",
+                [newest],
+            )
+            .unwrap();
+        }
+
+        let spool = pigeon_spool::Spool::new(tmp.path().to_path_buf());
+        assert_eq!(
+            notify::release_bodies(&queue, &spool, unix_now()).await,
+            1,
+            "a delivered body behind 250 waiting messages was not released"
         );
     }
 

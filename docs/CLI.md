@@ -6,7 +6,7 @@
 pigeon <noun> <verb> [target] [options]
 ```
 
-A noun on its own prints its help, except `pigeon domains`, which lists them. Every command takes `--help`.
+A noun on its own prints its help, except `pigeon domains`, which lists them. Every command takes `--help`, and `pigeon --version` prints the version.
 
 Commands open the database directly, whether or not the daemon is running. The daemon checks for changes once a second and applies them itself. Run them as the user the daemon runs as: `sudo -u pigeon pigeon ...`.
 

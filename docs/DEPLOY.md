@@ -124,7 +124,7 @@ SPF, blocklists and the per-address limit depend on the address each connection 
 
 **Nothing arrives, and `domain check` is clean.** Check that port 25 is reachable from outside: `nc -vz mx.example.com 25` from another network. Cloud firewalls often block it by default.
 
-**`550` for a new domain.** It accepts no mail until its MX record points here. `pigeon domain show` gives its status, and `pigeon domain check` what is missing.
+**`450` for a new domain.** It accepts no mail until its MX record points here, and tells senders to try again. `pigeon domain show` gives its status, and `pigeon domain check` what is missing.
 
 **Mail arrives but lands in spam.** Check reverse DNS and SPF, both of which `pigeon domain check` reports. Give DMARC reports a week before changing anything else.
 

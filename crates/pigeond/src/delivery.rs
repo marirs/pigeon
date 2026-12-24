@@ -306,6 +306,9 @@ async fn housekeeping(
     {
         tracing::error!(error = %e, "cannot expire stored return paths");
     }
+    if let Err(e) = pigeon_spool::greylist::forget_idle(&conn, retain, now) {
+        tracing::error!(error = %e, "cannot expire greylist entries");
+    }
 }
 
 /// Remove spool files no message refers to, and say how many went.
