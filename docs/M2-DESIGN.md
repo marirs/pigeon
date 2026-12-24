@@ -735,7 +735,8 @@ database.
 `Authentication-Results` becomes **unconditional whenever authentication was
 evaluated** rather than optional: local disposition may differ from published
 policy (RFC 7489 §6.7), and a recipient accepting mail despite `p=reject` needs
-the recorded verdict. §7.
+the recorded verdict. §7. **Superseded** for `p=reject`, which is refused with a
+550. Recording is unchanged.
 
 **R-6 — `mail-auth` 0.12.1, one hickory at 0.26.1.** Not a downgrade to 0.25:
 that would import RUSTSEC-2026-0119 and RUSTSEC-2026-0118, the second of which

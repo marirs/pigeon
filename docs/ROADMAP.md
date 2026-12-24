@@ -20,7 +20,7 @@ a tag, no release is described as production ready.
 
 ### Not built
 
-- Enforcing DMARC: refusing mail that fails a sender's `p=reject` policy
+- Accepting mail that fails DMARC on the word of an ARC sealer the operator trusts
 - Removing `Authentication-Results` headers that claim this host's name
 - Sending forwarded mail and delivery reports through a relay
 - Trying a second address when one does not answer, and IPv4 after IPv6

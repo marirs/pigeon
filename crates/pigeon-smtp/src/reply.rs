@@ -248,6 +248,17 @@ pub fn message_rejected() -> Reply {
     Reply::line(550, "Message rejected")
 }
 
+/// The message fails its `From:` domain's own `p=reject`.
+///
+/// Says why, unlike [`message_rejected`]: the policy is public, and a sender
+/// whose DNS is wrong has only this text to find that out from.
+pub fn dmarc_rejected() -> Reply {
+    Reply::line(
+        550,
+        "5.7.1 Rejected by the DMARC policy of the domain in the From header",
+    )
+}
+
 /// Too many trace headers: the message appears to be looping.
 ///
 /// Permanent, because a message going round in circles will do so again on

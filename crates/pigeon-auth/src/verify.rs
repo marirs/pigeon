@@ -233,7 +233,8 @@ pub struct DmarcVerdict {
     pub domain: String,
     pub dkim: Outcome,
     pub spf: Outcome,
-    /// The published policy: **recorded, not enforced** (R-5).
+    /// What the domain asks receivers to do with mail that fails. Acted on
+    /// through [`Verdicts::dmarc_action`].
     pub policy: DmarcPolicy,
 }
 
@@ -271,6 +272,44 @@ pub struct Verdicts {
     pub authentication_results: String,
     /// Signatures present, and signatures verified. Unequal means the cap bit.
     pub dkim_signatures: (usize, usize),
+}
+
+/// What the sender's own DMARC policy asks of this message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmarcAction {
+    Accept,
+    /// The domain in `From:` publishes `p=reject`, and nothing it authorises
+    /// vouches for this message.
+    Reject,
+    /// The same, except that a DNS failure left one of the checks unanswered, so
+    /// a retry can give a different result.
+    Defer,
+}
+
+impl Verdicts {
+    /// Whether to take this message, judged by the policy of its `From:` domain.
+    ///
+    /// Only `p=reject` is acted on. `p=quarantine` asks for the junk folder, and
+    /// a forwarder has none: the verdict travels in `Authentication-Results` and
+    /// the mailbox decides.
+    ///
+    /// A policy that could not be looked up is accepted. There is nothing to
+    /// enforce, and deferring would make every domain with broken DNS unable to
+    /// write here.
+    pub fn dmarc_action(&self) -> DmarcAction {
+        if self.dmarc.policy != DmarcPolicy::Reject || self.dmarc.passes() {
+            return DmarcAction::Accept;
+        }
+        // Any signature, not only an aligned one: `aligned` is an approximation
+        // made without DNS, and a refusal cannot be taken back.
+        let unanswered =
+            self.spf.is_transient() || self.dkim.iter().any(|d| d.outcome.is_transient());
+        if unanswered {
+            DmarcAction::Defer
+        } else {
+            DmarcAction::Reject
+        }
+    }
 }
 
 impl From<&DkimResult> for Outcome {
@@ -612,6 +651,68 @@ mod tests {
         let relayable = Received::new(CONFORMING).normalise();
         assert!(!relayable.was_converted());
         assert_eq!(relayable.as_bytes(), CONFORMING);
+    }
+
+    // --------------------------------------------------------- DMARC action
+
+    fn verdicts(policy: DmarcPolicy, spf: Outcome, dkim: Outcome, aligned: Outcome) -> Verdicts {
+        Verdicts {
+            spf,
+            dkim: vec![DkimVerdict {
+                domain: "example.com".into(),
+                outcome: dkim,
+                aligned: true,
+            }],
+            dmarc: DmarcVerdict {
+                domain: "example.com".into(),
+                dkim: aligned,
+                spf: Outcome::None,
+                policy,
+            },
+            arc: None,
+            authentication_results: String::new(),
+            dkim_signatures: (1, 1),
+        }
+    }
+
+    #[test]
+    fn only_a_reject_policy_refuses_a_failing_message() {
+        use DmarcPolicy::*;
+        for (policy, expected) in [
+            (Reject, DmarcAction::Reject),
+            (Quarantine, DmarcAction::Accept),
+            (None, DmarcAction::Accept),
+            (Unspecified, DmarcAction::Accept),
+        ] {
+            let failing = verdicts(policy, Outcome::Fail, Outcome::Fail, Outcome::None);
+            assert_eq!(failing.dmarc_action(), expected, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn one_aligned_pass_is_enough_under_a_reject_policy() {
+        let passing = verdicts(
+            DmarcPolicy::Reject,
+            Outcome::Fail,
+            Outcome::Pass,
+            Outcome::Pass,
+        );
+        assert_eq!(passing.dmarc_action(), DmarcAction::Accept);
+    }
+
+    #[test]
+    fn an_unanswered_check_defers_rather_than_refuses() {
+        for (spf, dkim) in [
+            (Outcome::TempError, Outcome::Fail),
+            (Outcome::Fail, Outcome::TempError),
+        ] {
+            let unknown = verdicts(DmarcPolicy::Reject, spf, dkim, Outcome::None);
+            assert_eq!(
+                unknown.dmarc_action(),
+                DmarcAction::Defer,
+                "{spf:?} {dkim:?}"
+            );
+        }
     }
 
     // ------------------------------------------------------ header removal

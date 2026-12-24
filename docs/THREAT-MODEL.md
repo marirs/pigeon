@@ -94,10 +94,14 @@ performed. A resolver that lies about MX records redirects mail; the loop check
 and the queue's classification limit the damage but do not prevent it. Run a
 resolver you trust.
 
-**A failed DMARC check is recorded, not enforced.** Mail that fails the policy of
-its claimed sender is forwarded with the verdict in `Authentication-Results`, and
-the destination decides. Pigeon can therefore carry forged mail to your mailbox,
-and its reputation there suffers for it.
+**Only `p=reject` stops forged mail.** A message that fails the DMARC policy of
+the domain in its `From:` is refused when that policy is `p=reject`, and asked to
+retry when a DNS failure left SPF or DKIM unanswered. Under `p=quarantine`,
+`p=none` or no policy, it is forwarded with the verdict in
+`Authentication-Results` and the destination decides. The same goes for a policy
+that could not be looked up, and for a message whose `From:` names several
+domains, which DMARC does not cover. Peers listed under `trusted` in `[abuse]`,
+and bounces to a return path this host issued, are not held to the policy.
 
 **An `Authentication-Results` header that uses this host's name is not removed**
 from incoming mail. A receiver that trusts this host's results could read a forged

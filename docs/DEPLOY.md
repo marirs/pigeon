@@ -132,6 +132,8 @@ SPF, blocklists and the per-address limit depend on the address each connection 
 
 **Everything is refused with 452.** The spool filesystem is below the disk floor. `pigeon health` shows the free space.
 
+**A sender gets `550 5.7.1 Rejected by the DMARC policy`.** Their domain publishes `p=reject`, and neither its SPF record nor a DKIM signature vouches for the message. The fix is in their DNS. Two cases are not the sender's fault: a mailing list that changes messages and keeps the author's address, which cannot be excused one list at a time, and a backup MX of yours, whose address goes under `trusted` in `[abuse]`.
+
 **The daemon does not start.** `journalctl -u pigeond -n 20` has the reason: a permission, a missing file, or a port that is taken. After five attempts in a minute systemd stops trying. Once it is fixed:
 
 ```bash

@@ -31,6 +31,7 @@ Operating:
 - Everything is managed with the `pigeon` command, with `--json` output for scripts
 - MX, SPF, DKIM, DMARC and reverse DNS checks that print the record to publish
 - An email when a domain stops working and when it recovers
+- Mail that fails its sender's `p=reject` DMARC policy is refused
 - Blocklists, greylisting and an external spam scanner, all off until configured
 - A health check with an exit code, Prometheus metrics, and backup and verify commands
 

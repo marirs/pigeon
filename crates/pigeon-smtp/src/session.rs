@@ -435,6 +435,7 @@ impl Session {
             Err(DataError::TooLarge) => reply::message_too_large(),
             Err(DataError::Malformed) => reply::message_malformed(),
             Err(DataError::Rejected) => reply::message_rejected(),
+            Err(DataError::DmarcRejected) => reply::dmarc_rejected(),
             Err(DataError::TooManyHops) => reply::too_many_hops(),
             Err(DataError::Temporary) => reply::temporary_failure(),
             Err(DataError::Busy) => reply::too_busy(),
@@ -810,6 +811,8 @@ pub enum DataError {
     /// again — and said during the conversation, so the sender still has the
     /// message and reports the failure to whoever wrote it.
     Rejected,
+    /// Failed the DMARC policy that the domain in its `From:` publishes.
+    DmarcRejected,
 }
 
 #[cfg(test)]
@@ -1134,6 +1137,16 @@ mod tests {
         // Still available once the transaction is abandoned.
         run(&mut s, b"RSET\r\n");
         assert!(matches!(run(&mut s, b"STARTTLS\r\n"), Action::StartTls(_)));
+    }
+
+    #[test]
+    fn a_dmarc_refusal_is_permanent_and_says_why() {
+        let Action::Reply(reply) = session().data_received(Err(DataError::DmarcRejected)) else {
+            panic!("a refused message is answered with a reply");
+        };
+        let text = reply.to_string();
+        assert!(text.starts_with("550 5.7.1 "), "{text}");
+        assert!(text.contains("DMARC"), "{text}");
     }
 
     #[test]

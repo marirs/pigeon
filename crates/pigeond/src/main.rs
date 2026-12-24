@@ -1157,6 +1157,35 @@ impl SpoolSink {
                 }
             };
 
+            // A returning bounce is exempt. Its recipient is a return path this
+            // host issued, which already proves that it answers mail sent from
+            // here, and many servers send bounces unsigned from a domain with
+            // `p=reject`. A trusted peer is exempt because SPF describes the
+            // host before it: a backup MX fails it for everybody's mail.
+            let returning = group
+                .recipients
+                .iter()
+                .all(|address| returning_bounce(&runtime, address).is_some());
+            if !returning && !self.abuse.trusts(peer) {
+                use pigeon_auth::verify::DmarcAction;
+                let refusal = match processed.verdicts.dmarc_action() {
+                    DmarcAction::Accept => None,
+                    DmarcAction::Reject => Some(DataError::DmarcRejected),
+                    DmarcAction::Defer => Some(DataError::Temporary),
+                };
+                if let Some(refusal) = refusal {
+                    tracing::info!(
+                        %id,
+                        %peer,
+                        from_domain = %processed.verdicts.dmarc.domain,
+                        ?refusal,
+                        "not accepting a message that fails its sender's DMARC policy"
+                    );
+                    self.discard(&prepared).await;
+                    return Err(refusal);
+                }
+            }
+
             // One buffer: the pipeline's output already carries the trace
             // header, the authentication results and the ARC set.
             let payload = processed.payload.as_bytes().to_vec();
@@ -2353,6 +2382,141 @@ mod tests {
             spooled.contains("smtp.mailfrom=alice@remote.test"),
             "SPF was evaluated for another address:\n{spooled}"
         );
+    }
+
+    /// A sink whose verifier sees `remote.test` publish these records. Messages
+    /// from [`accept_message`] say `From: <sender@remote.test>` and arrive from
+    /// 192.0.2.10.
+    async fn sink_seeing(
+        dir: &Path,
+        records: &'static [(&'static str, pigeon_testkit::dns::TxtAnswer)],
+    ) -> (SpoolSink, PathBuf) {
+        let (mut sink, db) = queued_sink(dir);
+        sink.auth.pipeline = Arc::new(pigeon_auth::pipeline::Pipeline::new(
+            pigeon_testkit::dns::verifier_with_txt(records).await,
+            "pigeon.test",
+        ));
+        (sink, db)
+    }
+
+    fn accepted_messages(db: &Path) -> i64 {
+        pigeon_db::open(db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM message", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// `remote.test` with this DMARC policy, and SPF that does not name the peer.
+    macro_rules! forged_under {
+        ($policy:literal) => {
+            &[
+                (
+                    "_dmarc.remote.test",
+                    pigeon_testkit::dns::TxtAnswer::Text(concat!("v=DMARC1; p=", $policy)),
+                ),
+                (
+                    "remote.test",
+                    pigeon_testkit::dns::TxtAnswer::Text("v=spf1 -all"),
+                ),
+            ]
+        };
+    }
+
+    #[tokio::test]
+    async fn mail_that_fails_a_reject_policy_is_refused_and_not_kept() {
+        let tmp = TempDir::new("dmarc-reject");
+        let (sink, db) = sink_seeing(tmp.path(), forged_under!("reject")).await;
+
+        let refusal = accept_message(&sink, "alice@remote.test", &["a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::DmarcRejected));
+        assert_eq!(accepted_messages(&db), 0);
+        assert_eq!(survey_spool(tmp.path()).await.unwrap().messages, 0);
+    }
+
+    #[tokio::test]
+    async fn mail_that_fails_a_weaker_policy_is_forwarded_with_the_verdict() {
+        let tmp = TempDir::new("dmarc-quarantine");
+        let (sink, _db) = sink_seeing(tmp.path(), forged_under!("quarantine")).await;
+
+        let id = accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("only p=reject refuses");
+        let spooled = std::fs::read_to_string(tmp.path().join(format!("{id}-g0.eml"))).unwrap();
+        assert!(spooled.contains("policy.dmarc=quarantine"), "{spooled}");
+    }
+
+    #[tokio::test]
+    async fn mail_that_passes_a_reject_policy_is_accepted() {
+        use pigeon_testkit::dns::TxtAnswer;
+        let tmp = TempDir::new("dmarc-pass");
+        let (sink, _db) = sink_seeing(
+            tmp.path(),
+            &[
+                ("_dmarc.remote.test", TxtAnswer::Text("v=DMARC1; p=reject")),
+                ("remote.test", TxtAnswer::Text("v=spf1 ip4:192.0.2.10 -all")),
+            ],
+        )
+        .await;
+        accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("the sender's own server was refused");
+    }
+
+    #[tokio::test]
+    async fn a_dns_failure_under_a_reject_policy_asks_the_sender_to_retry() {
+        use pigeon_testkit::dns::TxtAnswer;
+        let tmp = TempDir::new("dmarc-defer");
+        let (sink, db) = sink_seeing(
+            tmp.path(),
+            &[
+                ("_dmarc.remote.test", TxtAnswer::Text("v=DMARC1; p=reject")),
+                ("remote.test", TxtAnswer::Failure),
+            ],
+        )
+        .await;
+        let refusal = accept_message(&sink, "alice@remote.test", &["a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::Temporary));
+        assert_eq!(accepted_messages(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn a_trusted_peer_is_not_held_to_the_senders_policy() {
+        // A backup MX: SPF fails for everything it passes on.
+        let tmp = TempDir::new("dmarc-trusted");
+        let (mut sink, _db) = sink_seeing(tmp.path(), forged_under!("reject")).await;
+        sink.abuse = Arc::new(Abuse {
+            blocklists: Vec::new(),
+            trusted: ["192.0.2.10".parse().unwrap()].into_iter().collect(),
+            greylist_seconds: 0,
+            scanner: None,
+            resolver: Arc::new(pigeon_dns::SystemResolver::offline()),
+        });
+        accept_message(&sink, "alice@remote.test", &["a@example.com"])
+            .await
+            .expect("a trusted peer was refused");
+    }
+
+    #[tokio::test]
+    async fn a_returning_bounce_is_exempt_from_its_domains_policy() {
+        let tmp = TempDir::new("dmarc-bounce");
+        // The path is issued before the policy exists, by an ordinary message.
+        let (mut sink, db) = queued_sink(tmp.path());
+        let issued = return_path_for(&sink, &db, "alice@remote.test").await;
+        sink.auth.pipeline = Arc::new(pigeon_auth::pipeline::Pipeline::new(
+            pigeon_testkit::dns::verifier_with_txt(forged_under!("reject")).await,
+            "pigeon.test",
+        ));
+
+        accept_message(&sink, "", &[issued.as_str()])
+            .await
+            .expect("an unsigned bounce to a return path was refused");
+
+        // The null sender alone does not exempt anything.
+        let refusal = accept_message(&sink, "", &["a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::DmarcRejected));
+        let refusal = accept_message(&sink, "", &[issued.as_str(), "a@example.com"]).await;
+        assert_eq!(refusal, Err(DataError::DmarcRejected));
+        assert_eq!(accepted_messages(&db), 2);
     }
 
     /// The answer to one `RCPT TO`, for a message from `sender`.
