@@ -243,13 +243,6 @@ fn received_header(hostname: &str, session: &Session, peer: SocketAddr, tls: boo
     )
 }
 
-/// The shared form of [`crate::session::ReturnPathCheck`].
-///
-/// Named so the type is not repeated at every call site, and shared rather than
-/// cloned per connection: it holds the SRS key ring, and a copy per concurrent
-/// session would be a copy of the key material per session.
-pub type SharedReturnPathCheck = dyn Fn(&str) -> Result<(), usize> + Send + Sync;
-
 #[derive(Clone)]
 pub struct ServerConfig {
     /// Name used in the banner and EHLO response. Must match forward and
@@ -301,17 +294,6 @@ pub struct ServerConfig {
     /// advertised `AUTH` and accepted mail anyway would make the credential
     /// decoration.
     pub require_auth: bool,
-
-    /// Refuse recipients whose sender cannot be given a return path (R-4).
-    ///
-    /// Shared rather than cloned per connection: it holds the SRS key ring,
-    /// and one copy per concurrent session would be one copy of the key
-    /// material per session.
-    ///
-    /// `None` means no sender is refused for this reason, which is what a
-    /// Pigeon with no forwarding configured should do — and what keeps the
-    /// protocol tests independent of the rewriting scheme.
-    pub return_path: Option<Arc<SharedReturnPathCheck>>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -328,7 +310,6 @@ impl std::fmt::Debug for ServerConfig {
             .field("max_session", &self.max_session)
             .field("require_auth", &self.require_auth)
             .field("tls", &self.tls.is_some())
-            .field("return_path", &self.return_path.is_some())
             .finish()
     }
 }
@@ -348,7 +329,6 @@ impl Default for ServerConfig {
             max_session: Duration::from_secs(3600),
             require_auth: false,
             tls: None,
-            return_path: None,
         }
     }
 }
@@ -637,9 +617,6 @@ async fn handle<S: MessageSink>(
     );
     if config.require_auth {
         session = session.with_required_auth();
-    }
-    if let Some(check) = config.return_path.clone() {
-        session = session.with_return_path_check(Box::new(move |sender| check(sender)));
     }
     let mut lines = LineReader::new(MAX_COMMAND_LINE);
     let mut line = Vec::with_capacity(MAX_COMMAND_LINE);

@@ -5,49 +5,10 @@
 //! into the loop that drains the queue would make the two compete for the same
 //! permits.
 
-use pigeon_auth::{Day, SrsError};
 use pigeon_spool::dsn::{self, Enqueued, Owed, ReversalFailure};
 use pigeon_spool::{Spool, SpoolId};
 
-use crate::Queue;
-
-/// Reverse a stored return path back into the address that sent the message.
-///
-/// The classification is the point. A report can only be abandoned for a
-/// **permanent** condition — an address that is not a return path at all, or
-/// one whose tag will never verify. A ring that cannot be read *right now* is a
-/// local fault, and treating it as permanent would consume an obligation
-/// because a file was briefly unreadable.
-pub fn reverse(
-    srs: &pigeon_auth::Srs,
-    return_path: &str,
-    now: Day,
-) -> Result<String, (ReversalFailure, String)> {
-    let local = return_path
-        .rsplit_once('@')
-        .map(|(l, _)| l)
-        .unwrap_or(return_path);
-
-    match srs.reverse(local, now) {
-        Ok(reversed) => Ok(reversed.address),
-
-        // Nothing about waiting produces a recipient from these.
-        Err(e @ SrsError::NotRewritten) => Err((ReversalFailure::Permanent, e.to_string())),
-        Err(e @ SrsError::Malformed(_)) => Err((ReversalFailure::Permanent, e.to_string())),
-        Err(e @ SrsError::BadTag) => Err((ReversalFailure::Permanent, e.to_string())),
-        // Expired is permanent because time only moves further away from the
-        // window: the address was valid and will not be again.
-        Err(e @ SrsError::Expired { .. }) => Err((ReversalFailure::Permanent, e.to_string())),
-
-        // These are all about *this host* rather than about the address.
-        //
-        // A future-dated address means the clock jumped backwards here; the
-        // ring cases mean the file is unreadable or has no eligible key. Every
-        // one of them can be fixed, and the address may be perfectly good — so
-        // the obligation stays owed and the next pass tries again.
-        Err(e) => Err((ReversalFailure::Local, e.to_string())),
-    }
-}
+use crate::{Queue, Runtime, return_path, routing};
 
 /// Generate reports for everything currently owed.
 ///
@@ -57,7 +18,7 @@ pub fn reverse(
 pub async fn run_once(
     queue: &Queue,
     spool: &Spool,
-    srs: &pigeon_auth::Srs,
+    runtime: &Runtime,
     hostname: &str,
     now: i64,
 ) -> usize {
@@ -74,24 +35,53 @@ pub async fn run_once(
 
     let mut queued = 0;
     for report in owed {
-        if generate(queue, spool, srs, hostname, &report, now).await {
+        if generate(queue, spool, runtime, hostname, &report, now).await {
             queued += 1;
         }
     }
     queued
 }
 
+/// Who a report is for, and where that address is delivered.
+///
+/// The sender may be on a domain this host carries. Its mail exchanger is then
+/// this machine, which delivery refuses to connect to, so the report follows
+/// the same route any other mail for that address takes.
+fn addressee(
+    runtime: &Runtime,
+    conn: &rusqlite::Connection,
+    stored: &str,
+    now: i64,
+) -> Result<(String, Vec<String>), (ReversalFailure, String)> {
+    let recipient = return_path::reverse(&runtime.srs, conn, stored, now)?;
+    match routing::onward(&runtime.snapshot, &recipient) {
+        Ok(destinations) => Ok((recipient, destinations)),
+        Err(routing::Refusal::NoSuchUser) => Err((
+            ReversalFailure::Permanent,
+            format!("{recipient} is on a domain carried here and routes nowhere"),
+        )),
+        Err(routing::Refusal::NotAccepting) => Err((
+            ReversalFailure::Local,
+            format!("{recipient} is on a domain that is not accepting mail"),
+        )),
+    }
+}
+
 /// One report: reverse, render, install, enqueue.
 async fn generate(
     queue: &Queue,
     spool: &Spool,
-    srs: &pigeon_auth::Srs,
+    runtime: &Runtime,
     hostname: &str,
     report: &Owed,
     now: i64,
 ) -> bool {
-    let recipient = match reverse(srs, &report.return_path, Day::now()) {
-        Ok(address) => address,
+    let addressee = {
+        let conn = queue.conn.lock().await;
+        addressee(runtime, &conn, &report.return_path, now)
+    };
+    let (recipient, destinations) = match addressee {
+        Ok(found) => found,
 
         Err((ReversalFailure::Local, why)) => {
             // Kept owed. The next pass tries again, and an operator who fixes
@@ -181,6 +171,7 @@ async fn generate(
             &dsn_spool_id,
             body.len() as i64,
             &recipient,
+            &destinations,
             now,
         )
     };

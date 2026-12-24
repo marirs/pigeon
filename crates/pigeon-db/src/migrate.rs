@@ -80,6 +80,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "freeze",
         sql: include_bytes!("../migrations/0007_freeze.sql"),
     },
+    Migration {
+        version: 8,
+        name: "stored-return-path",
+        sql: include_bytes!("../migrations/0008_stored_return_path.sql"),
+    },
 ];
 
 /// What a run did.
@@ -432,6 +437,7 @@ mod tests {
                 "schema_migration",
                 "sender_identity",
                 "setting",
+                "stored_return_path",
             ]
         );
 
@@ -479,6 +485,8 @@ mod tests {
                 "principal_grant_by_domain",
                 "principal_grant_domain_wide",
                 "principal_grant_identity",
+                // Retention, by age again.
+                "stored_return_path_by_age",
             ]
         );
 

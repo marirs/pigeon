@@ -35,6 +35,7 @@ pub mod dsn;
 pub mod greylist;
 pub mod queue;
 pub mod report;
+pub mod return_path;
 pub mod store;
 
 pub use accept::{AcceptFailure, Acceptance, Destination, Reconciled, accept};

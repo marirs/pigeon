@@ -83,7 +83,10 @@ fn a_corrupted_database_is_refused_rather_than_half_read() {
             .unwrap();
         let len = file.metadata().unwrap().len();
         assert!(len > 8192, "the fixture database is too small to corrupt");
-        file.seek(SeekFrom::Start(len / 2)).unwrap();
+        // From the start of a page, where its header is. The middle of a page
+        // can be free space, and damage there is damage to nothing.
+        const PAGE: u64 = 4096;
+        file.seek(SeekFrom::Start(len / 2 / PAGE * PAGE)).unwrap();
         file.write_all(&vec![0xa5; 2048]).unwrap();
         file.sync_all().unwrap();
     }

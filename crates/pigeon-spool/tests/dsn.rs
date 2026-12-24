@@ -78,6 +78,11 @@ impl Drop for Fixture {
     }
 }
 
+/// The one place every report below is delivered.
+fn alice() -> Vec<String> {
+    vec!["alice@remote.test".to_string()]
+}
+
 #[test]
 fn a_failure_is_owed_and_carries_the_addresses_the_sender_wrote() {
     let mut f = Fixture::new("owed");
@@ -140,6 +145,7 @@ async fn a_report_is_queued_as_an_ordinary_message_with_a_null_sender() {
         // The *reversed* return path: the original sender, not the SRS address,
         // which would deliver the bounce back into Pigeon.
         "alice@remote.test",
+        &alice(),
         2000,
     )
     .unwrap();
@@ -206,11 +212,29 @@ async fn a_second_generator_is_superseded_rather_than_duplicating_the_report() {
         .unwrap();
 
     assert!(matches!(
-        dsn::enqueue(&mut f.conn, &first, &a, 8, "alice@remote.test", 2000).unwrap(),
+        dsn::enqueue(
+            &mut f.conn,
+            &first,
+            &a,
+            8,
+            "alice@remote.test",
+            &alice(),
+            2000
+        )
+        .unwrap(),
         Enqueued::Queued { .. }
     ));
     assert_eq!(
-        dsn::enqueue(&mut f.conn, &second, &b, 8, "alice@remote.test", 2000).unwrap(),
+        dsn::enqueue(
+            &mut f.conn,
+            &second,
+            &b,
+            8,
+            "alice@remote.test",
+            &alice(),
+            2000
+        )
+        .unwrap(),
         Enqueued::Superseded,
         "the second generator enqueued a duplicate report"
     );
@@ -263,7 +287,16 @@ async fn a_partially_claimed_set_is_superseded_whole() {
         .await
         .unwrap();
     assert_eq!(
-        dsn::enqueue(&mut f.conn, &report, &dsn_id, 6, "alice@remote.test", 2000).unwrap(),
+        dsn::enqueue(
+            &mut f.conn,
+            &report,
+            &dsn_id,
+            6,
+            "alice@remote.test",
+            &alice(),
+            2000
+        )
+        .unwrap(),
         Enqueued::Superseded
     );
 
@@ -310,7 +343,16 @@ async fn a_body_is_kept_while_a_report_is_still_owed() {
         .install(&f.spool().begin(&dsn_id), &[b"report"])
         .await
         .unwrap();
-    dsn::enqueue(&mut f.conn, &report, &dsn_id, 6, "alice@remote.test", 2000).unwrap();
+    dsn::enqueue(
+        &mut f.conn,
+        &report,
+        &dsn_id,
+        6,
+        "alice@remote.test",
+        &alice(),
+        2000,
+    )
+    .unwrap();
 
     assert!(
         dsn::body_may_be_removed(&f.conn, message_id).unwrap(),

@@ -341,6 +341,11 @@ impl Srs {
         }
     }
 
+    /// The domain rewritten addresses are in.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
     /// Rewrite `local@domain` into an address in this host's domain.
     ///
     /// Returns the complete rewritten address. The caller decides what to do
@@ -439,6 +444,10 @@ impl Srs {
     fn reverse_srs0(&self, rest: &str, now: Day) -> Result<Reversed, SrsError> {
         let (tag_field, rest) = split_once_field(rest).ok_or(SrsError::Malformed("tag"))?;
         let (stamp, rest) = split_once_field(rest).ok_or(SrsError::Malformed("timestamp"))?;
+        // Folded with the tag: both are Base32, where case carries nothing, and
+        // a mail server that lower-cases a local part still sends a bounce that
+        // belongs to somebody.
+        let stamp = &stamp.to_ascii_uppercase();
         let (domain_field, local_field) =
             split_once_field(rest).ok_or(SrsError::Malformed("domain"))?;
 
@@ -544,6 +553,7 @@ impl Srs {
             return Err(SrsError::BadTag);
         }
 
+        let presented = presented.to_ascii_uppercase();
         for key in self.ring.keys() {
             let expected = expected_for(&key.secret);
             // Constant-time: a byte-at-a-time comparison leaks the tag's

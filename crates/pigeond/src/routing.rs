@@ -54,7 +54,41 @@ pub enum Refusal {
     NotAccepting,
 }
 
+/// Where mail this host sends on its own account goes: a report, a returned
+/// bounce, or a message one of its users submitted.
+///
+/// An address on a domain carried here follows its routing rules, because its
+/// mail exchanger is this machine and delivery refuses to connect to itself.
+/// Any other address is its own destination.
+pub fn onward(snapshot: &Snapshot, address: &str) -> Result<Vec<String>, Refusal> {
+    let parsed = Address::parse(address).map_err(|_| Refusal::NoSuchUser)?;
+    match snapshot.resolve(&parsed) {
+        Decision::UnknownDomain => Ok(vec![address.to_string()]),
+        Decision::Forward { destinations, .. } => {
+            Ok(destinations.iter().map(ToString::to_string).collect())
+        }
+        Decision::DomainNotAccepting => Err(Refusal::NotAccepting),
+        Decision::Reject { .. } | Decision::NoRoute => Err(Refusal::NoSuchUser),
+    }
+}
+
 impl Plan {
+    /// Record where a returned bounce goes, under the domain it was sent to.
+    ///
+    /// Reversing the return path is the decision, so there is no rule to
+    /// consult for the address itself.
+    pub fn returned(&mut self, address: &str, domain: &str, destinations: Vec<String>) {
+        if Address::parse(address).is_ok_and(|parsed| self.lookup(&parsed).is_none()) {
+            self.decided.push((
+                address.to_string(),
+                Resolved {
+                    domain: domain.to_ascii_lowercase(),
+                    destinations,
+                },
+            ));
+        }
+    }
+
     /// Route one recipient and record the result.
     ///
     /// The address is stored as the sender wrote it, because that is what a
